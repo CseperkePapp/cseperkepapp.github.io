@@ -30,6 +30,21 @@ Welcome to my animation laboratory - a growing collection of interactive web exp
 
 ---
 
+### 📚 [Flipbook & Bookshelf](flipbook/)
+*Issuu-style 3D PDF page turning, and a bookshelf where the books jump out and open*
+
+**[🔗 Flipbook demo](https://cseperkepapp.github.io/flipbook/)** • **[📚 Bookshelf demo](https://cseperkepapp.github.io/flipbook/shelf.html)**
+
+- **WebGL page curl** - drag a corner and the page bends, catches the light and casts a shadow
+- **Your own PDFs** - rendered with PDF.js, nothing uploaded
+- **Newspaper spin-in** - optional old-film entrance
+- **Bookshelf** - spines sized by page count, brass bookends that spring apart, books that fly off the shelf and open
+- **Drop-in** - one `<div>` and a script tag, or a ready Elementor widget for WordPress
+
+**Tech Stack:** WebGL, PDF.js, CSS 3D transforms, Web Animations API
+
+---
+
 ## 🎨 Animation Techniques Explored
 
 | Technique | Currently Using | Status |

@@ -1,0 +1,1362 @@
+<!-- ============================================================
+     3D PDF BOOKSHELF — standalone Elementor HTML widget
+     2026-12-16 · engine: site/flipbook/flipbook.js + shelf.js (inlined below)
+
+     WHAT IT DOES
+     A row of PDFs stands on a shelf showing only their spines, like a real
+     bookshelf. Spine thickness follows page count on a squeezed log scale
+     (4 pages = slim but still a book, 400+ = thickest). Hover a book and it slides forward and sways while
+     its neighbours lean away. Pick one and it jumps off the shelf, arcs up, spins
+     past the front, lands with a thump and opens as a 3D flipbook. Brass bookends
+     hold the row tight; they spring outward while you browse. "Back to shelf"
+     or Esc shuts it with a page turn and flies it home.
+
+     HOW TO USE
+     1. Upload the PDFs to the WordPress Media Library and copy their URLs.
+     2. Paste this whole file into an Elementor "HTML" widget.
+     3. Edit the list in data-flipshelf below: one {"pdf": ..., "title": ...} per
+        book. Titles go on the spines. Keep it valid JSON (double quotes, commas
+        between books, none after the last).
+     4. Optional: data-material = walnut (brass bookends), oak (steel) or ebony (copper).
+     PDF.js 3.11.174 loads from cdnjs on first use.
+     ============================================================ -->
+<style>
+  .pc-shelf { padding: 8px 0 48px; border-radius: 12px; color: #e8e8e4;
+    background: radial-gradient(ellipse at 50% 0%, #3a3c40 0%, #1d1e21 65%); }
+</style>
+<div class="pc-shelf" data-book-height="240" data-material="walnut" data-flipshelf='[
+  {"pdf": "PDF_URL_1", "title": "First title"},
+  {"pdf": "PDF_URL_2", "title": "Second title"},
+  {"pdf": "PDF_URL_3", "title": "Third title"}
+]'></div>
+<script>
+/*!
+ * Flipbook — a WebGL page-turning viewer for PDFs and images.
+ * No dependencies except PDF.js (loaded on demand from cdnjs, or from `pdfjsBase`).
+ *
+ *   const book = Flipbook.create(element, { pdf: 'magazine.pdf' });
+ *   book.next(); book.prev(); book.goTo(5); book.on('change', e => ...);
+ *
+ * Or with no script of your own:
+ *   <div data-flipbook-pdf="magazine.pdf" style="height:640px"></div>
+ *   <script src="flipbook.js"><\/script>  (closing tag escaped so this file can be inlined)
+ *
+ * MIT licence.
+ */
+(function (global) {
+  'use strict';
+
+  var PDFJS_VERSION = '3.11.174';
+  var PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/' + PDFJS_VERSION + '/';
+
+  /* ------------------------------------------------------------------ */
+  /* Page sources: { count, aspect, render(index, widthPx) -> Promise<TexImageSource> } */
+
+  function loadScript(src) {
+    return new Promise(function (res, rej) {
+      var s = document.createElement('script');
+      s.src = src;
+      s.onload = res;
+      s.onerror = function () { rej(new Error('Could not load ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function loadPdfjs(base) {
+    var ready = global.pdfjsLib ? Promise.resolve() : loadScript(base + 'pdf.min.js');
+    return ready.then(function () {
+      var lib = global.pdfjsLib;
+      if (!lib) throw new Error('PDF.js did not load');
+      if (!lib.GlobalWorkerOptions.workerSrc && !lib.GlobalWorkerOptions.workerPort) {
+        lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.js';
+      }
+      return lib;
+    });
+  }
+
+  function pdfSource(input, opts) {
+    return loadPdfjs(opts.pdfjsBase || PDFJS_CDN).then(function (lib) {
+      var params = { isEvalSupported: false };
+      if (typeof input === 'string' || input instanceof URL) params.url = String(input);
+      else params.data = input instanceof ArrayBuffer ? new Uint8Array(input) : input;
+      var task = lib.getDocument(params);
+      if (opts.onProgress) task.onProgress = function (p) { opts.onProgress(p.loaded, p.total); };
+      return task.promise;
+    }).then(function (doc) {
+      return doc.getPage(1).then(function (first) {
+        var v = first.getViewport({ scale: 1 });
+        var chain = Promise.resolve();
+        return {
+          count: doc.numPages,
+          aspect: v.width / v.height,
+          render: function (i, width) {
+            var job = chain.then(function () {
+              return doc.getPage(i + 1).then(function (page) {
+                var base = page.getViewport({ scale: 1 });
+                var vp = page.getViewport({ scale: width / base.width });
+                var c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(vp.width));
+                c.height = Math.max(1, Math.round(vp.height));
+                var ctx = c.getContext('2d');
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(0, 0, c.width, c.height);
+                return page.render({ canvasContext: ctx, viewport: vp }).promise.then(function () { return c; });
+              });
+            });
+            chain = job.catch(function () {});
+            return job;
+          },
+          destroy: function () { doc.destroy(); }
+        };
+      });
+    });
+  }
+
+  function imageSource(urls) {
+    function load(u) {
+      return new Promise(function (res, rej) {
+        var im = new Image();
+        im.crossOrigin = 'anonymous';
+        im.onload = function () { res(im); };
+        im.onerror = function () { rej(new Error('Could not load ' + u)); };
+        im.src = u;
+      });
+    }
+    return load(urls[0]).then(function (first) {
+      return {
+        count: urls.length,
+        aspect: first.naturalWidth / first.naturalHeight,
+        render: function (i) { return i === 0 ? Promise.resolve(first) : load(urls[i]); }
+      };
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Small matrix helpers (column-major, like WebGL) */
+
+  function perspective(fovy, aspect, near, far) {
+    var f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+  }
+  function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function norm(a) { var l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+  function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function lookAt(e, c, up) {
+    var z = norm(sub(e, c)), x = norm(cross(up, z)), y = cross(z, x);
+    return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+  }
+  function mul(a, b) {
+    var o = new Float32Array(16);
+    for (var i = 0; i < 4; i++) for (var j = 0; j < 4; j++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k];
+      o[i * 4 + j] = s;
+    }
+    return o;
+  }
+  function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+  function smooth(t) { return t * t * (3 - 2 * t); }
+
+  /* ------------------------------------------------------------------ */
+  /* Shaders */
+
+  var VS = [
+    'attribute vec3 aPos; attribute vec3 aNor; attribute vec2 aUV;',
+    'uniform mat4 uMVP; uniform vec3 uOffset;',
+    'varying vec2 vUV; varying vec3 vNor; varying vec3 vPos;',
+    'void main(){ vUV=aUV; vNor=aNor; vPos=aPos+uOffset; gl_Position=uMVP*vec4(vPos,1.0); }'
+  ].join('\n');
+
+  // vUV.x is always "distance from the spine" (0..1); uMirror flips texture sampling for left-hand pages.
+  var FS = [
+    'precision mediump float;',
+    'uniform sampler2D uTex; uniform float uMirror; uniform vec3 uLight; uniform float uFlat;',
+    'uniform vec4 uShadow; uniform float uShadowK; uniform float uTint; uniform float uGutter;',
+    'uniform float uSpec; uniform vec3 uEye;',
+    'varying vec2 vUV; varying vec3 vNor; varying vec3 vPos;',
+    'void main(){',
+    '  vec2 uv = vec2(uMirror > 0.5 ? 1.0 - vUV.x : vUV.x, vUV.y);',
+    '  vec3 col = texture2D(uTex, uv).rgb * uTint;',
+    '  vec3 n = normalize(vNor); if (!gl_FrontFacing) n = -n;',
+    '  float shade = (0.6 + 0.4 * max(dot(n, uLight), 0.0)) / uFlat;',
+    '  float g = 1.0 - uGutter * (0.38 * exp(-vUV.x * 30.0) + 0.08 * exp(-vUV.x * 6.0));',
+    '  float edge = mix(uShadow.x, uShadow.y, vUV.y);',
+    '  float d = (vPos.x - edge) * uShadow.z;',
+    '  float s = d > 0.0 ? 1.0 - uShadow.w * exp(-d * uShadowK) : 1.0;',
+    '  vec3 h = normalize(uLight + normalize(uEye - vPos));',
+    '  float sp = uSpec * pow(max(dot(n, h), 0.0), 48.0);',
+    '  gl_FragColor = vec4(col * shade * g * s + sp, 1.0);',
+    '}'
+  ].join('\n');
+
+  var SHADOW_VS = [
+    'attribute vec3 aPos; uniform mat4 uMVP; uniform vec4 uRect; uniform float uSoft;',
+    'varying highp vec2 vP;',
+    'void main(){ vec2 p = mix(uRect.xy - uSoft, uRect.zw + uSoft, aPos.xy); vP = p;',
+    '  gl_Position = uMVP * vec4(p, -0.004, 1.0); }'
+  ].join('\n');
+  var SHADOW_FS = [
+    'precision mediump float; uniform highp vec4 uRect; uniform highp float uSoft; uniform float uAlpha; varying highp vec2 vP;',
+    'void main(){ vec2 c=(uRect.xy+uRect.zw)*0.5; vec2 hs=(uRect.zw-uRect.xy)*0.5;',
+    '  vec2 q=abs(vP-c)-hs; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0);',
+    '  float a=uAlpha*(1.0-smoothstep(-uSoft*0.3,uSoft,d)); gl_FragColor=vec4(0.0,0.0,0.0,a); }'
+  ].join('\n');
+
+  /* ------------------------------------------------------------------ */
+  /* UI styles (injected once; override with your own CSS) */
+
+  var CSS = [
+    '.fbk{position:relative;overflow:hidden;outline:none;-webkit-user-select:none;user-select:none}',
+    '.fbk canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:pan-y}',
+    '.fbk-bar{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);display:flex;align-items:center;gap:4px;',
+    'padding:4px;border-radius:999px;background:rgba(20,20,22,.72);color:#fff;font:500 14px/1 system-ui,sans-serif;',
+    '-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);box-shadow:0 4px 18px rgba(0,0,0,.25)}',
+    '.fbk-bar button{all:unset;cursor:pointer;width:40px;height:40px;border-radius:50%;display:grid;place-items:center}',
+    '.fbk-bar button:hover{background:rgba(255,255,255,.14)}',
+    '.fbk-bar button:focus-visible{outline:2px solid #fff;outline-offset:-2px}',
+    '.fbk-bar button:disabled{opacity:.35;cursor:default;background:none}',
+    '.fbk-bar svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}',
+    '.fbk-count{min-width:76px;text-align:center;font-variant-numeric:tabular-nums}',
+    '.fbk-msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;',
+    'color:inherit;font:15px/1.5 system-ui,sans-serif;pointer-events:none}',
+    '.fbk-msg[hidden]{display:none}',
+    '.fbk canvas{transition:filter .9s ease}',
+    '.fbk.fbk-film canvas{filter:sepia(.75) contrast(1.2) brightness(.92);transition:none}',
+    '.fbk.fbk-film::after{content:"";position:absolute;inset:0;pointer-events:none;',
+    'background:radial-gradient(ellipse at center,rgba(0,0,0,0) 38%,rgba(0,0,0,.62) 100%);animation:fbk-flicker .11s steps(2) infinite}',
+    '@keyframes fbk-flicker{50%{opacity:.78}}'
+  ].join('');
+
+  var ICON = {
+    prev: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
+    next: '<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>',
+    full: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>'
+  };
+
+  /* ------------------------------------------------------------------ */
+
+  var NU = 48, NV = 24;           // turning-page mesh resolution
+  var LIGHT = norm([-0.35, 0.5, 1.0]);
+
+  function Flipbook(el, opts) {
+    this.opts = Object.assign({
+      cover: true,        // first page shown alone, like a magazine cover
+      tilt: 0.2,          // camera tilt in radians (0 = flat top-down)
+      curl: 1.25,         // how much the page bends while turning
+      ui: true,           // built-in prev / next / fullscreen bar
+      keyboard: true,
+      peek: true,         // corner lifts when hovered with a mouse
+      duration: 0.75,     // rough seconds for a page turn
+      maxTexture: 2048,
+      stackEdges: false,  // true = draw a hint of the paper stack beside the pages
+      entrance: 'none',   // 'spin' = old-film newspaper spin-in when the book scrolls into view
+      entranceTime: 1.7,  // seconds
+      page: 0             // start page (0-based)
+    }, opts || {});
+    this.el = el;
+    this.handlers = {};
+    this.src = null;
+    this.W = 0.7071;
+    this.spread = 0;
+    this.flip = null;
+    this.tex = new Map();
+    this.dirty = true;
+    this._raf = 0;
+    this._last = 0;
+    this._loop = this._loop.bind(this);
+    this._setup();
+    if (this.opts.source || this.opts.pdf || this.opts.images) this.load(this.opts);
+  }
+
+  Flipbook.prototype = {
+    /* ---------- public API ---------- */
+    on: function (name, fn) { (this.handlers[name] = this.handlers[name] || []).push(fn); return this; },
+    next: function () { this._turn(1); },
+    prev: function () { this._turn(-1); },
+    goTo: function (page) {
+      if (!this.src) { this.opts.page = page; return; }
+      this.flip = null;
+      this.spread = clamp(Math.floor((page + this._off()) / 2), 0, this._max());
+      this._changed();
+    },
+    get pageCount() { return this.src ? this.src.count : 0; },
+    get visiblePages() {
+      var l = this._left(this.spread), r = this._right(this.spread), out = [];
+      if (this._has(l)) out.push(l);
+      if (this._has(r)) out.push(r);
+      return out;
+    },
+
+    load: function (o) {
+      var self = this;
+      this._msg('Loading…');
+      this._clearTextures();
+      if (this.src && this.src.destroy && this._ownSrc) this.src.destroy();
+      this.src = null;
+      this._ownSrc = !o.source;
+      var p;
+      if (o.source) p = Promise.resolve(o.source);
+      else if (o.pdf) p = pdfSource(o.pdf, {
+        pdfjsBase: this.opts.pdfjsBase,
+        onProgress: function (got, total) {
+          self._msg(total ? 'Loading… ' + Math.round(got / total * 100) + '%' : 'Loading… ' + Math.round(got / 1024) + ' KB');
+        }
+      });
+      else if (o.images) p = imageSource(o.images);
+      else p = Promise.reject(new Error('Nothing to show: pass pdf, images or source'));
+      return p.then(function (src) {
+        self.src = src;
+        self.W = src.aspect || 0.7071;
+        self._buildStatic();
+        self.flip = null;
+        self.spread = clamp(Math.floor(((o.page != null ? o.page : self.opts.page) + self._off()) / 2), 0, self._max());
+        self._msg('');
+        self._armEntrance();
+        self._resize();
+        self._changed();
+        self._emit('load', { pageCount: src.count });
+      }).catch(function (err) {
+        self._msg('Could not open this document. ' + (err && err.message ? err.message : ''));
+        self._emit('error', err);
+        throw err;
+      });
+    },
+
+    // Screen rectangle (viewport css px) of a page while the book is at rest, or null if not visible.
+    pageRect: function (page) {
+      if (!this.src || !this.gl) return null;
+      var s = this.spread, side = page === this._right(s) ? 1 : page === this._left(s) ? -1 : 0;
+      if (!side) return null;
+      this._camera(this._center(s));
+      var m = this.mvp, W = this.W, r = this.el.getBoundingClientRect();
+      var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+      [[0, -0.5], [0, 0.5], [side * W, -0.5], [side * W, 0.5]].forEach(function (q) {
+        var cx = m[0] * q[0] + m[4] * q[1] + m[12], cy = m[1] * q[0] + m[5] * q[1] + m[13], cw = m[3] * q[0] + m[7] * q[1] + m[15];
+        var px = (cx / cw + 1) / 2 * r.width, py = (1 - cy / cw) / 2 * r.height;
+        x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+      });
+      return { x: r.left + x0, y: r.top + y0, w: x1 - x0, h: y1 - y0 };
+    },
+
+    playEntrance: function () {
+      this._intro = { wait: true, seen: true, seenAt: performance.now() };
+      this._kick();
+    },
+
+    _armEntrance: function () {
+      var self = this, reduce = global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (this.opts.entrance !== 'spin' || reduce) { this._intro = null; return; }
+      this._intro = { wait: true, seen: false };
+      if (this._io) this._io.disconnect();
+      if (!global.IntersectionObserver) { this.playEntrance(); return; }
+      this._io = new IntersectionObserver(function (es) {
+        if (es[0].isIntersecting && self._intro && !self._intro.seen) {
+          self._intro.seen = true; self._intro.seenAt = performance.now();
+          self._io.disconnect(); self._kick();
+        }
+      }, { threshold: 0.35 });
+      this._io.observe(this.el);
+    },
+
+    destroy: function () {
+      this._io && this._io.disconnect();
+      cancelAnimationFrame(this._raf);
+      this._ro && this._ro.disconnect();
+      this._clearTextures();
+      this.el.innerHTML = '';
+      this.el.classList.remove('fbk');
+    },
+
+    /* ---------- page maths ---------- */
+    _off: function () { return this.opts.cover ? 1 : 0; },
+    _max: function () { return this.src ? Math.floor((this.src.count - 1 + this._off()) / 2) : 0; },
+    _left: function (s) { return 2 * s - this._off(); },
+    _right: function (s) { return 2 * s + 1 - this._off(); },
+    _has: function (p) { return !!this.src && p >= 0 && p < this.src.count; },
+    _center: function (s) {
+      var l = this._has(this._left(s)), r = this._has(this._right(s));
+      return l && r ? 0 : r ? this.W / 2 : l ? -this.W / 2 : 0;
+    },
+
+    /* ---------- setup ---------- */
+    _setup: function () {
+      var self = this, el = this.el;
+      if (!document.getElementById('fbk-css')) {
+        var st = document.createElement('style');
+        st.id = 'fbk-css';
+        st.textContent = CSS;
+        document.head.appendChild(st);
+      }
+      el.classList.add('fbk');
+      if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+      if (this.opts.keyboard && !el.hasAttribute('tabindex')) el.tabIndex = 0;
+
+      var c = this.canvas = document.createElement('canvas');
+      el.appendChild(c);
+      this.msgEl = document.createElement('div');
+      this.msgEl.className = 'fbk-msg';
+      this.msgEl.hidden = true;
+      el.appendChild(this.msgEl);
+
+      if (this.opts.ui) {
+        var bar = document.createElement('div');
+        bar.className = 'fbk-bar';
+        bar.innerHTML = '<button type="button" data-a="prev" aria-label="Previous page">' + ICON.prev + '</button>' +
+          '<span class="fbk-count" aria-live="polite"></span>' +
+          '<button type="button" data-a="next" aria-label="Next page">' + ICON.next + '</button>' +
+          '<button type="button" data-a="full" aria-label="Full screen">' + ICON.full + '</button>';
+        el.appendChild(bar);
+        this.bar = bar;
+        bar.addEventListener('click', function (e) {
+          var b = e.target.closest('button');
+          if (!b) return;
+          var a = b.getAttribute('data-a');
+          if (a === 'prev') self.prev();
+          else if (a === 'next') self.next();
+          else if (a === 'full') self.toggleFullscreen();
+        });
+      }
+
+      var gl = c.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true });
+      this.gl2 = !!gl;
+      if (!gl) gl = c.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true });
+      if (!gl) { this._msg('This browser cannot show 3D pages (WebGL is off).'); return; }
+      this.gl = gl;
+      this.prog = this._program(VS, FS);
+      this.shadowProg = this._program(SHADOW_VS, SHADOW_FS);
+      this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+      this.maxTex = Math.min(this.opts.maxTexture, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+
+      // 1x1 white texture for blank pages and page-edge layers
+      this.white = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.white);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+
+      this.shadowQuad = this._mesh([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0], null, null, [0, 1, 2, 0, 2, 3]);
+      this._buildSheet();
+      this._buildStatic();
+
+      this._ro = new ResizeObserver(function () { self._resize(); });
+      this._ro.observe(el);
+      this._bindInput();
+      this._resize();
+      this._kick();
+    },
+
+    _program: function (vs, fs) {
+      var gl = this.gl;
+      function sh(type, src) {
+        var s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+        return s;
+      }
+      var p = gl.createProgram();
+      gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+      gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+      gl.bindAttribLocation(p, 0, 'aPos');
+      gl.bindAttribLocation(p, 1, 'aNor');
+      gl.bindAttribLocation(p, 2, 'aUV');
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      var u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+      for (var i = 0; i < n; i++) {
+        var name = gl.getActiveUniform(p, i).name;
+        u[name] = gl.getUniformLocation(p, name);
+      }
+      return { p: p, u: u };
+    },
+
+    _mesh: function (pos, nor, uv, idx, dynamic) {
+      var gl = this.gl, m = { count: idx.length };
+      var usage = dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
+      m.pos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, m.pos); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), usage);
+      if (nor) { m.nor = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, m.nor); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(nor), usage); }
+      if (uv) { m.uv = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, m.uv); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uv), gl.STATIC_DRAW); }
+      m.idx = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.idx); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+      return m;
+    },
+
+    // Grid of (nu x nv) cells. uv.x = distance from spine. side = +1 right page, -1 left page.
+    _grid: function (nu, nv, side, dynamic) {
+      var pos = [], nor = [], uv = [], idx = [], W = this.W;
+      for (var j = 0; j <= nv; j++) for (var i = 0; i <= nu; i++) {
+        var u = i / nu, v = j / nv;
+        pos.push(side * u * W, v - 0.5, 0);
+        nor.push(0, 0, 1);
+        uv.push(u, v);
+      }
+      for (j = 0; j < nv; j++) for (i = 0; i < nu; i++) {
+        var a = j * (nu + 1) + i, b = a + 1, c = a + nu + 2, d = a + nu + 1;
+        if (side > 0) idx.push(a, b, c, a, c, d); else idx.push(a, c, b, a, d, c);
+      }
+      var m = this._mesh(pos, nor, uv, idx, dynamic);
+      m.posArr = new Float32Array(pos);
+      m.norArr = new Float32Array(nor);
+      return m;
+    },
+
+    _buildStatic: function () {
+      if (!this.gl) return;
+      this.leftMesh = this._grid(1, 1, -1);
+      this.rightMesh = this._grid(1, 1, 1);
+      this._buildSheet();
+    },
+    _buildSheet: function () { if (this.gl) this.sheet = this._grid(NU, NV, 1, true); },
+
+    /* ---------- the page curl ---------- */
+    // t: 0 = leaf lies on the right, 1 = on the left. dir: +1 dragged from right, -1 from left.
+    _shapeSheet: function (t, dir, grabV) {
+      var m = this.sheet, P = m.posArr, N = m.norArr, W = this.W, ds = W / NU;
+      var K = this.opts.curl, s = Math.sin(Math.PI * t), lift = 0.0025;
+      var zmax = 0;
+      for (var j = 0; j <= NV; j++) {
+        var v = j / NV, row = j * (NU + 1);
+        var corner = Math.sqrt((v - grabV) * (v - grabV) + 0.02) - 0.45;
+        var x = 0, z = 0;
+        P[row * 3] = 0; P[row * 3 + 1] = v - 0.5; P[row * 3 + 2] = lift;
+        for (var i = 1; i <= NU; i++) {
+          var u = (i - 0.5) / NU;
+          var lead = (u - 0.5) - 0.75 * corner;
+          var a = clamp(Math.PI * t + dir * K * s * lead, 0, Math.PI);
+          x += ds * Math.cos(a);
+          z += ds * Math.sin(a);
+          var k = (row + i) * 3;
+          P[k] = x; P[k + 1] = v - 0.5; P[k + 2] = z + lift;
+          if (i === NU && z > zmax) zmax = z;
+        }
+      }
+      // normals from neighbouring vertices
+      for (j = 0; j <= NV; j++) for (i = 0; i <= NU; i++) {
+        var c = j * (NU + 1) + i;
+        var i0 = i > 0 ? c - 1 : c, i1 = i < NU ? c + 1 : c;
+        var j0 = j > 0 ? c - NU - 1 : c, j1 = j < NV ? c + NU + 1 : c;
+        var du = [P[i1 * 3] - P[i0 * 3], P[i1 * 3 + 1] - P[i0 * 3 + 1], P[i1 * 3 + 2] - P[i0 * 3 + 2]];
+        var dv = [P[j1 * 3] - P[j0 * 3], P[j1 * 3 + 1] - P[j0 * 3 + 1], P[j1 * 3 + 2] - P[j0 * 3 + 2]];
+        var n = norm(cross(du, dv));
+        N[c * 3] = n[0]; N[c * 3 + 1] = n[1]; N[c * 3 + 2] = n[2];
+      }
+      var gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.pos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, P);
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.nor); gl.bufferSubData(gl.ARRAY_BUFFER, 0, N);
+      var last = NU * 3, top = (NV * (NU + 1) + NU) * 3;
+      return { e0: P[last], e1: P[top], zmax: zmax };
+    },
+
+    /* ---------- textures ---------- */
+    _clearTextures: function () {
+      var gl = this.gl;
+      this.tex.forEach(function (e) { if (e.t && gl) gl.deleteTexture(e.t); });
+      this.tex.clear();
+    },
+
+    _want: function (p) {
+      if (!this._has(p)) return;
+      var e = this.tex.get(p), w = this.texW;
+      if (e && (e.pending || e.failed || e.w >= w * 0.8)) return;
+      if (!e) { e = { t: null, w: 0 }; this.tex.set(p, e); }
+      e.pending = true;
+      var self = this, src = this.src;
+      src.render(p, w).then(function (img) {
+        if (self.src !== src || !self.gl) return;
+        var gl = self.gl;
+        var t = e.t || gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        if (self.gl2) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        } else gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        if (self.aniso) gl.texParameterf(gl.TEXTURE_2D, self.aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
+        e.t = t; e.w = w; e.pending = false;
+        self.dirty = true; self._kick();
+      }).catch(function () { e.pending = false; e.failed = true; });
+    },
+
+    _texFor: function (p) { var e = this.tex.get(p); return e && e.t ? e.t : this.white; },
+
+    _prefetch: function () {
+      if (!this.src) return;
+      var s = this.flip ? this.flip.base : this.spread;
+      var order = [this._left(s), this._right(s), this._left(s + 1), this._right(s + 1),
+        this._left(s - 1), this._right(s - 1), this._left(s + 2), this._right(s + 2)];
+      for (var i = 0; i < order.length; i++) this._want(order[i]);
+      var lo = this._left(s) - 6, hi = this._right(s) + 7, gl = this.gl, tex = this.tex;
+      tex.forEach(function (e, p) {
+        if ((p < lo || p > hi) && !e.pending) { if (e.t) gl.deleteTexture(e.t); tex.delete(p); }
+      });
+    },
+
+    /* ---------- layout ---------- */
+    _resize: function () {
+      if (!this.gl) return;
+      var dpr = Math.min(global.devicePixelRatio || 1, 2);
+      var w = Math.max(1, Math.round(this.el.clientWidth * dpr)), h = Math.max(1, Math.round(this.el.clientHeight * dpr));
+      if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+      this._camera(0);
+      var px = this._pagePx * 1.2;
+      this.texW = Math.min(this.maxTex, Math.max(256, Math.ceil(px / 256) * 256));
+      this._prefetch();
+      this.dirty = true;
+      this._kick();
+    },
+
+    _camera: function (cx) {
+      var cw = this.canvas.width, ch = this.canvas.height, A = cw / ch, W = this.W;
+      var fov = 0.38, tf = Math.tan(fov / 2);
+      var pad = this.opts.ui ? 64 * Math.min(global.devicePixelRatio || 1, 2) / ch : 0;
+      var hh = 0.5 * 1.22, hw = W * 1.06;
+      var d = Math.max(hh / tf, hw / (tf * A)) / (1 - pad);
+      var tilt = this.opts.tilt;
+      var cy = -pad * d * tf * 0.9;
+      this.eye = [cx, cy - d * Math.sin(tilt), d * Math.cos(tilt)];
+      this.target = [cx, cy, 0];
+      this.fov = fov; this.aspect = A;
+      var proj = perspective(fov, A, d * 0.1, d * 4);
+      var view = lookAt(this.eye, this.target, [0, 1, 0]);
+      this.mvp = mul(proj, view);
+      this._pagePx = ch * (1 / (2 * d * tf)) * W; // page width in device pixels (approx.)
+    },
+
+    // screen (css px within element) -> point on the book plane z=0
+    _hit: function (sx, sy) {
+      var r = this.el.getBoundingClientRect();
+      var nx = (sx - r.left) / r.width * 2 - 1, ny = 1 - (sy - r.top) / r.height * 2;
+      var f = norm(sub(this.target, this.eye)), rt = norm(cross(f, [0, 1, 0])), up = cross(rt, f);
+      var tf = Math.tan(this.fov / 2);
+      var d = [f[0] + rt[0] * nx * tf * this.aspect + up[0] * ny * tf,
+        f[1] + rt[1] * nx * tf * this.aspect + up[1] * ny * tf,
+        f[2] + rt[2] * nx * tf * this.aspect + up[2] * ny * tf];
+      var k = -this.eye[2] / d[2];
+      return { x: this.eye[0] + d[0] * k, y: this.eye[1] + d[1] * k };
+    },
+
+    /* ---------- turning ---------- */
+    _turn: function (dir) {
+      if (!this.src) return;
+      if (this.flip) this._commit(true);
+      if (dir > 0 && this.spread < this._max()) this.flip = { base: this.spread, t: 0, target: 1, dir: 1, grabV: 0.12 };
+      else if (dir < 0 && this.spread > 0) this.flip = { base: this.spread - 1, t: 1, target: 0, dir: -1, grabV: 0.12 };
+      this._prefetch();
+      this._kick();
+    },
+
+    // finish the current flip immediately (force) or when it has reached its target
+    _commit: function (force) {
+      var f = this.flip;
+      if (!f) return;
+      var land = force ? f.target : f.t;
+      if (f.peek && !force) land = f.dir > 0 ? 0 : 1;
+      this.spread = land >= 0.5 ? f.base + 1 : f.base;
+      this.flip = null;
+      this._changed();
+    },
+
+    _changed: function () {
+      this._prefetch();
+      this.dirty = true;
+      this._kick();
+      if (this.bar) {
+        var vis = this.visiblePages.map(function (p) { return p + 1; });
+        this.bar.querySelector('.fbk-count').textContent = (vis.length ? vis.join('–') : '–') + ' / ' + (this.src ? this.src.count : 0);
+        this.bar.querySelector('[data-a=prev]').disabled = this.spread <= 0;
+        this.bar.querySelector('[data-a=next]').disabled = this.spread >= this._max();
+      }
+      this._emit('change', { spread: this.spread, pages: this.visiblePages });
+    },
+
+    toggleFullscreen: function () {
+      var d = document;
+      try {
+        if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+        else (this.el.requestFullscreen || this.el.webkitRequestFullscreen).call(this.el);
+      } catch (e) { /* not allowed here */ }
+    },
+
+    _bindInput: function () {
+      var self = this, c = this.canvas, drag = null;
+      function onBook(h) { return Math.abs(h.y) <= 0.5 && h.x >= -self.W && h.x <= self.W; }
+
+      c.addEventListener('pointerdown', function (e) {
+        if (!self.src || e.button > 0 || self._intro) return;
+        var h = self._hit(e.clientX, e.clientY);
+        if (!onBook(h)) return;
+        var f = self.flip;
+        if (f && f.peek) { /* turn the peek into a drag */ }
+        else {
+          if (f) self._commit(true);
+          if (h.x > 0 && self.spread < self._max()) f = { base: self.spread, t: 0, target: 0, dir: 1 };
+          else if (h.x < 0 && self.spread > 0) f = { base: self.spread - 1, t: 1, target: 1, dir: -1 };
+          else return;
+        }
+        f.peek = false;
+        f.grabV = clamp(h.y + 0.5, 0, 1);
+        self.flip = f;
+        drag = { x0: f.dir > 0 ? Math.max(h.x, self.W * 0.6) : Math.min(h.x, -self.W * 0.6), sx: e.clientX, sy: e.clientY, moved: false, vt: 0, lt: f.t, ltime: performance.now(), id: e.pointerId };
+        f.drag = true;
+        try { c.setPointerCapture(e.pointerId); } catch (_) {}
+        self._prefetch();
+        self._kick();
+      });
+
+      c.addEventListener('pointermove', function (e) {
+        if (!self.src) return;
+        var h = self._hit(e.clientX, e.clientY);
+        if (drag && e.pointerId === drag.id) {
+          if (Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) > 6) drag.moved = true;
+          var f = self.flip, W = self.W, t;
+          if (f.dir > 0) t = clamp((drag.x0 - h.x) / (drag.x0 + W), 0, 1);
+          else t = 1 - clamp((h.x - drag.x0) / (W - drag.x0), 0, 1);
+          var now = performance.now(), dt = Math.max(1, now - drag.ltime) / 1000;
+          drag.vt = 0.7 * drag.vt + 0.3 * (t - drag.lt) / dt;
+          drag.lt = t; drag.ltime = now;
+          f.t = f.target = t;
+          f.grabV = clamp(h.y + 0.5, 0, 1);
+          self._kick();
+          return;
+        }
+        // hover: cursor + corner peek
+        var on = onBook(h);
+        c.style.cursor = on && ((h.x > 0 && self.spread < self._max()) || (h.x < 0 && self.spread > 0)) ? 'pointer' : '';
+        if (!self.opts.peek || e.pointerType !== 'mouse') return;
+        var W2 = self.W, corner = on && Math.abs(h.x) > W2 * 0.82;
+        var f2 = self.flip;
+        if (corner && !f2) {
+          if (h.x > 0 && self.spread < self._max()) self.flip = { base: self.spread, t: 0, target: 0.06, dir: 1, grabV: clamp(h.y + 0.5, 0, 1), peek: true };
+          else if (h.x < 0 && self.spread > 0) self.flip = { base: self.spread - 1, t: 1, target: 0.94, dir: -1, grabV: clamp(h.y + 0.5, 0, 1), peek: true };
+          self._kick();
+        } else if (f2 && f2.peek) {
+          if (corner && Math.sign(h.x) === (f2.dir > 0 ? 1 : -1)) { f2.grabV = clamp(h.y + 0.5, 0, 1); f2.target = f2.dir > 0 ? 0.06 : 0.94; }
+          else f2.target = f2.dir > 0 ? 0 : 1;
+          self._kick();
+        }
+      });
+
+      function release(e, cancelled) {
+        if (!drag || e.pointerId !== drag.id) return;
+        var f = self.flip;
+        f.drag = false;
+        var done;
+        if (!drag.moved && !cancelled) done = true;  // a click / tap turns the page
+        else if (cancelled) done = false;
+        else if (f.dir > 0) done = f.t > 0.35 || drag.vt > 1.2;
+        else done = f.t < 0.65 || drag.vt < -1.2;
+        f.target = (f.dir > 0) === done ? 1 : 0;
+        drag = null;
+        self._kick();
+      }
+      c.addEventListener('pointerup', function (e) { release(e, false); });
+      c.addEventListener('pointercancel', function (e) { release(e, true); });
+      c.addEventListener('pointerleave', function (e) {
+        var f = self.flip;
+        if (!drag && f && f.peek) { f.target = f.dir > 0 ? 0 : 1; self._kick(); }
+      });
+
+      if (this.opts.keyboard) this.el.addEventListener('keydown', function (e) {
+        var k = e.key;
+        if (k === 'ArrowRight' || k === 'PageDown' || k === ' ') self.next();
+        else if (k === 'ArrowLeft' || k === 'PageUp') self.prev();
+        else if (k === 'Home') self.goTo(0);
+        else if (k === 'End') self.goTo(self.pageCount - 1);
+        else return;
+        e.preventDefault();
+      });
+    },
+
+    _emit: function (name, data) { (this.handlers[name] || []).forEach(function (fn) { fn(data); }); },
+    _msg: function (text) { if (this.msgEl) { this.msgEl.textContent = text; this.msgEl.hidden = !text; } },
+
+    /* ---------- frame loop ---------- */
+    _kick: function () { if (!this._raf && this.gl) { this._last = performance.now(); this._raf = requestAnimationFrame(this._loop); } },
+
+    _loop: function (now) {
+      this._raf = 0;
+      var dt = Math.min(0.05, (now - this._last) / 1000);
+      this._last = now;
+      var f = this.flip, animating = false;
+      if (f && !f.drag) {
+        var diff = f.target - f.t;
+        var speed = 3.2 / this.opts.duration;
+        var step = diff * Math.min(1, dt * speed) + Math.sign(diff) * dt * 0.35 / this.opts.duration;
+        if (Math.abs(step) >= Math.abs(diff)) f.t = f.target; else f.t += step;
+        if (f.t === f.target) {
+          if (f.peek && (f.t === 0 || f.t === 1)) { this.flip = null; }
+          else if (!f.peek && (f.t === 0 || f.t === 1)) this._commit(false);
+        } else animating = true;
+      }
+      var I = this._intro;
+      if (I && I.seen) {
+        if (I.wait) {
+          var vis = this.visiblePages, ready = vis.length > 0, tex = this.tex;
+          vis.forEach(function (p) { var e = tex.get(p); if (!e || !e.t) ready = false; });
+          if (ready || now - I.seenAt > 1500) { I.wait = false; I.start = now; this.el.classList.add('fbk-film'); }
+        } else if (now - I.start > this.opts.entranceTime * 1000) { this._intro = null; this.el.classList.remove('fbk-film'); }
+        animating = true;
+        this.dirty = true;
+      }
+      if (this.flip || this.dirty || animating) { this._draw(now); this.dirty = false; }
+      if (animating) this._kick();
+    },
+
+    _draw: function (now) {
+      var gl = this.gl, P = this.prog, U = P.u, W = this.W;
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      if (!this.src) return;
+
+      var f = this.flip, base = f ? f.base : this.spread, t = f ? f.t : 0, st = smooth(t);
+      var cx = f ? this._center(base) * (1 - st) + this._center(base + 1) * st : this._center(base);
+      this._camera(cx);
+      var I = this._intro;
+      if (I) {
+        if (I.wait) return;                       // hidden until it plays
+        var p = clamp(((now || performance.now()) - I.start) / (this.opts.entranceTime * 1000), 0, 1);
+        var e = 1 - Math.pow(1 - p, 3);           // ease-out spin: three turns, slowing down
+        var a = (1 - e) * Math.PI * 6;
+        var c1 = 1.9, c3 = c1 + 1, q = p - 1;     // ease-out-back zoom: slight overshoot, then settles
+        var sc = 0.04 + 0.96 * (1 + c3 * q * q * q + c1 * q * q);
+        var ca = Math.cos(a) * sc, sa = Math.sin(a) * sc;
+        this.mvp = mul(this.mvp, new Float32Array([ca, sa, 0, 0, -sa, ca, 0, 0, 0, 0, sc, 0, cx - ca * cx, -sa * cx, 0, 1]));
+      }
+
+      var L = f ? this._left(base) : this._left(this.spread);
+      var R = f ? this._right(base + 1) : this._right(this.spread);
+      var hasL = this._has(L), hasR = this._has(R);
+
+      // soft shadow under the book
+      var x0 = hasL || (f && this._has(this._left(base + 1)) && st > 0.5) ? -W : 0;
+      var x1 = hasR || (f && this._has(this._right(base)) && st < 0.5) ? W : 0;
+      if (f) {
+        var lx = this._has(this._left(base)) ? -W : 0, lx1 = this._has(this._left(base + 1)) ? -W : 0;
+        var rx = this._has(this._right(base)) ? W : 0, rx1 = this._has(this._right(base + 1)) ? W : 0;
+        x0 = lx + (lx1 - lx) * st; x1 = rx + (rx1 - rx) * st;
+      }
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable(gl.DEPTH_TEST);
+      var S = this.shadowProg;
+      gl.useProgram(S.p);
+      gl.uniformMatrix4fv(S.u.uMVP, false, this.mvp);
+      gl.uniform4f(S.u.uRect, x0 + 0.01, -0.5 - 0.025, x1 + 0.01, 0.5 - 0.005);
+      gl.uniform1f(S.u.uSoft, 0.09);
+      gl.uniform1f(S.u.uAlpha, 0.5);
+      this._bind(this.shadowQuad, false);
+      gl.drawElements(gl.TRIANGLES, this.shadowQuad.count, gl.UNSIGNED_SHORT, 0);
+      gl.disable(gl.BLEND);
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.useProgram(P.p);
+      gl.uniformMatrix4fv(U.uMVP, false, this.mvp);
+      gl.uniform3fv(U.uLight, LIGHT);
+      gl.uniform1f(U.uFlat, 0.6 + 0.4 * LIGHT[2]);
+      gl.uniform3fv(U.uEye, this.eye);
+      gl.uniform1i(U.uTex, 0);
+      gl.activeTexture(gl.TEXTURE0);
+
+      var shape = f ? this._shapeSheet(t, f.dir, f.grabV) : null;
+      var sAmt = f ? 0.38 * Math.min(1, Math.sin(Math.PI * t) * 3) : 0;
+      var sK = shape ? 2.2 / (0.06 + shape.zmax) : 1;
+      gl.uniform4f(U.uShadow, shape ? shape.e0 : 0, shape ? shape.e1 : 0, 1, 0);
+      gl.uniform1f(U.uShadowK, sK);
+      gl.uniform1f(U.uSpec, 0);
+
+      // page-edge layers: a hint of the paper stack on each side
+      var pagesLeft = hasL ? L + 1 : 0, pagesRight = hasR ? this.src.count - R : 0;
+      gl.uniform1f(U.uGutter, 0);
+      gl.uniform1f(U.uMirror, 0);
+      gl.bindTexture(gl.TEXTURE_2D, this.white);
+      gl.uniform4f(U.uShadow, 0, 0, 1, 0);
+      if (this.opts.stackEdges) {
+        this._layers(this.leftMesh, -1, pagesLeft);
+        this._layers(this.rightMesh, 1, pagesRight);
+      }
+
+      gl.uniform1f(U.uGutter, 1);
+      gl.uniform3f(U.uOffset, 0, 0, 0);
+      gl.uniform1f(U.uTint, 1);
+      if (hasL) {
+        gl.uniform4f(U.uShadow, shape ? shape.e0 : 0, shape ? shape.e1 : 0, -1, shape ? sAmt : 0);
+        gl.uniform1f(U.uMirror, 1);
+        gl.bindTexture(gl.TEXTURE_2D, this._texFor(L));
+        this._bind(this.leftMesh, true);
+        gl.drawElements(gl.TRIANGLES, this.leftMesh.count, gl.UNSIGNED_SHORT, 0);
+      }
+      if (hasR) {
+        gl.uniform4f(U.uShadow, shape ? shape.e0 : 0, shape ? shape.e1 : 0, 1, shape ? sAmt : 0);
+        gl.uniform1f(U.uMirror, 0);
+        gl.bindTexture(gl.TEXTURE_2D, this._texFor(R));
+        this._bind(this.rightMesh, true);
+        gl.drawElements(gl.TRIANGLES, this.rightMesh.count, gl.UNSIGNED_SHORT, 0);
+      }
+
+      if (f) {
+        gl.uniform4f(U.uShadow, 0, 0, 1, 0);
+        gl.uniform1f(U.uSpec, 0.07);
+        gl.uniform1f(U.uGutter, 0.6);
+        this._bind(this.sheet, true);
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+        gl.uniform1f(U.uMirror, 0);
+        gl.bindTexture(gl.TEXTURE_2D, this._texFor(this._right(base)));
+        gl.drawElements(gl.TRIANGLES, this.sheet.count, gl.UNSIGNED_SHORT, 0);
+        gl.cullFace(gl.FRONT);
+        gl.uniform1f(U.uMirror, 1);
+        gl.bindTexture(gl.TEXTURE_2D, this._texFor(this._left(base + 1)));
+        gl.drawElements(gl.TRIANGLES, this.sheet.count, gl.UNSIGNED_SHORT, 0);
+        gl.disable(gl.CULL_FACE);
+      }
+    },
+
+    _layers: function (mesh, side, pages) {
+      var gl = this.gl, U = this.prog.u, n = Math.min(6, Math.ceil(pages / 6));
+      if (!n) return;
+      this._bind(mesh, true);
+      for (var k = n; k >= 1; k--) {
+        gl.uniform3f(U.uOffset, side * k * 0.0032, -k * 0.0026, -k * 0.0012);
+        gl.uniform1f(U.uTint, 0.97 - k * 0.035);
+        gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+      }
+    },
+
+    _bind: function (m, full) {
+      var gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.pos);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      if (full) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, m.nor);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, m.uv);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+      } else {
+        gl.disableVertexAttribArray(1);
+        gl.disableVertexAttribArray(2);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.idx);
+    }
+  };
+
+  Flipbook.create = function (el, opts) { return new Flipbook(typeof el === 'string' ? document.querySelector(el) : el, opts); };
+  Flipbook.pdfSource = pdfSource;
+  Flipbook.imageSource = imageSource;
+  Flipbook.version = '0.2.0';
+
+  // <div data-flipbook-pdf="file.pdf"> auto-mount
+  function auto() {
+    var nodes = document.querySelectorAll('[data-flipbook-pdf]:not(.fbk)');
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      Flipbook.create(n, { pdf: n.getAttribute('data-flipbook-pdf'), page: Math.max(0, (+n.getAttribute('data-flipbook-page') || 1) - 1), entrance: n.getAttribute('data-flipbook-entrance') || 'none' });
+    }
+  }
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', auto); else setTimeout(auto, 0);
+  }
+
+  global.Flipbook = Flipbook;
+})(typeof window !== 'undefined' ? window : this);
+
+/*!
+ * FlipShelf — a 3D bookshelf of PDFs. Spines face you, books wobble when hovered,
+ * and the chosen one jumps off the shelf, spins to face you and opens as a Flipbook.
+ * Needs flipbook.js loaded first. MIT licence.
+ *
+ *   FlipShelf.create(element, { books: [{ pdf: 'a.pdf', title: 'Spring catalogue' }, ...] });
+ *
+ * Or with no script of your own:
+ *   <div data-flipshelf='[{"pdf":"a.pdf","title":"Spring"},{"pdf":"b.pdf","title":"Summer"}]'></div>
+ */
+(function (global) {
+  'use strict';
+  var FB = global.Flipbook;
+
+  var CSS = [
+    '.fs{position:relative}',
+    '.fs-row{display:flex;align-items:flex-end;justify-content:safe center;padding:80px 32px 0;',
+    'perspective:1500px;perspective-origin:50% 20%;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}',
+    '.fs-group{display:flex;align-items:flex-end;flex:none;padding:0 30px;margin:0 auto}',
+    '.fs-slot{all:unset;position:relative;flex:none;cursor:pointer;transform-style:preserve-3d;transform-origin:50% 100%;margin:0 -1px;',
+    'transition:transform .6s cubic-bezier(.3,1.7,.5,1),margin .55s cubic-bezier(.3,1.6,.5,1)}',
+    '.fs.fs-loose .fs-slot{margin:0 var(--cm)}',
+    '.fs.fs-loose .fs-box{transform:rotateY(83deg)}',
+    /* bookends: brass L-shaped stops that hug the row, and spring outward while browsing */
+    '.fs-end{flex:none;position:relative;width:14px;height:var(--eh);z-index:2;transform-origin:50% 100%;',
+    'transition:transform .65s cubic-bezier(.3,1.9,.5,1)}',
+    /* metal: brushed micro-lines over a rounded-bar gradient, bevelled edges, and a light sweep when the shelf loosens */
+    '.fs-end::before{content:"";position:absolute;inset:0;border-radius:9px 9px 1px 1px;',
+    'background:repeating-linear-gradient(0deg,rgba(255,255,255,.035) 0 1px,rgba(0,0,0,0) 1px 3px,rgba(0,0,0,.03) 3px 4px),',
+    'linear-gradient(90deg,var(--m1),var(--m3) 28%,var(--m5) 44%,var(--m4) 52%,var(--m2) 72%,var(--m1));',
+    'box-shadow:0 8px 16px rgba(0,0,0,.5),inset 1.5px 0 0 rgba(255,255,255,.35),inset -2px 0 0 rgba(0,0,0,.35),inset 0 2px 0 rgba(255,255,255,.5)}',
+    '.fs-end::after{content:"";position:absolute;bottom:0;width:48px;height:5px;border-radius:2px 2px 1px 1px;',
+    'background:repeating-linear-gradient(90deg,rgba(255,255,255,.08) 0 1px,rgba(0,0,0,.06) 1px 2px),linear-gradient(var(--m5),var(--m3) 40%,var(--m1));',
+    'box-shadow:0 3px 5px rgba(0,0,0,.5)}',
+    '.fs-shine{position:absolute;inset:0;border-radius:9px 9px 1px 1px;pointer-events:none;',
+    'background:linear-gradient(170deg,rgba(255,255,255,0) 35%,rgba(255,255,255,.75) 47%,rgba(255,255,255,0) 58%) no-repeat;',
+    'background-size:100% 300%;background-position:0 -120%;mix-blend-mode:overlay}',
+    '.fs.fs-loose .fs-shine{animation:fs-shine 1.2s cubic-bezier(.3,.6,.3,1) 1}',
+    '@keyframes fs-shine{from{background-position:0 -120%}to{background-position:0 220%}}',
+    '.fs-end-l::after{left:4px}.fs-end-r::after{right:4px}',
+    '.fs-end-l{margin-right:2px}.fs-end-r{margin-left:2px}',
+    '.fs.fs-loose .fs-end-l{transform:translateX(-22px) rotateZ(-5deg)}',
+    '.fs.fs-loose .fs-end-r{transform:translateX(22px) rotateZ(5deg)}',
+    '.fs-slot[data-lean=l]{transform:rotateZ(-3deg)}.fs-slot[data-lean=r]{transform:rotateZ(3deg)}',
+    '.fs-slot[data-lean=L]{transform:rotateZ(-7deg)}.fs-slot[data-lean=R]{transform:rotateZ(7deg)}',
+    '.fs-slot[data-gone]{visibility:hidden}',
+    '.fs-slot:focus-visible{outline:2px solid currentColor;outline-offset:6px;border-radius:4px}',
+    '.fs-wob{position:absolute;inset:0;transform-style:preserve-3d;transform-origin:50% 100%}',
+    '.fs-slot:hover .fs-wob,.fs-slot:focus-visible .fs-wob{animation:fs-wob 1.9s ease-in-out infinite}',
+    '@keyframes fs-wob{0%,100%{transform:none}25%{transform:rotateZ(-1.4deg) rotateY(5deg)}75%{transform:rotateZ(1.4deg) rotateY(-5deg)}}',
+    '.fs-box{position:absolute;bottom:0;width:var(--w);height:var(--h);transform-style:preserve-3d;',
+    'transform:rotateY(90deg);transition:transform .6s cubic-bezier(.3,1.9,.45,1)}',
+    '.fs-slot:hover .fs-box,.fs-slot:focus-visible .fs-box{transform:translateY(-22px) translateZ(80px) rotateY(62deg)}',
+    '.fs-box>*{position:absolute;-webkit-backface-visibility:hidden;backface-visibility:hidden}',
+    '.fs-cover{inset:0;transform:translateZ(calc(var(--d)/2));background:#fff;overflow:hidden;border-radius:0 3px 3px 0}',
+    '.fs-cover img{width:100%;height:100%;display:block;object-fit:cover}',
+    '.fs-cover::after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,rgba(0,0,0,.28),rgba(0,0,0,0) 8%,rgba(255,255,255,.18) 40%,rgba(255,255,255,0) 60%)}',
+    '.fs-back{inset:0;transform:rotateY(180deg) translateZ(calc(var(--d)/2));background:var(--c);border-radius:3px 0 0 3px}',
+    '.fs-spine,.fs-edge{top:0;height:var(--h);width:var(--d);left:calc((var(--w) - var(--d))/2)}',
+    '.fs-spine{transform:rotateY(-90deg) translateZ(calc(var(--w)/2));color:var(--t);border-radius:3px;',
+    'background:linear-gradient(90deg,rgba(0,0,0,.35),rgba(255,255,255,.16) 30%,rgba(255,255,255,.02) 60%,rgba(0,0,0,.35)),var(--c);',
+    'display:flex;align-items:center;justify-content:space-between;flex-direction:column;padding:12px 0;box-sizing:border-box}',
+    '.fs-spine b{writing-mode:vertical-rl;font:700 clamp(9px,calc(var(--d)*.4),17px)/1 system-ui,sans-serif;letter-spacing:.02em;',
+    'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-height:calc(var(--h) - 60px)}',
+    '.fs-spine i{font:600 10px/1 system-ui,sans-serif;font-style:normal;opacity:.75;white-space:nowrap}',
+    '.fs-spine::before,.fs-spine::after{content:"";position:absolute;left:0;right:0;height:2px;background:var(--t);opacity:.35}',
+    '.fs-spine::before{top:8px}.fs-spine::after{bottom:8px}',
+    '.fs-edge{transform:rotateY(90deg) translateZ(calc(var(--w)/2));background:repeating-linear-gradient(90deg,#f6f2e8 0 1px,#d9d3c4 1px 2px)}',
+    '.fs-top,.fs-bot{left:0;width:var(--w);height:var(--d);top:calc((var(--h) - var(--d))/2);background:repeating-linear-gradient(0deg,#f6f2e8 0 1px,#d9d3c4 1px 2px)}',
+    '.fs-top{transform:rotateX(90deg) translateZ(calc(var(--h)/2))}.fs-bot{transform:rotateX(-90deg) translateZ(calc(var(--h)/2))}',
+    /* wooden shelf: a top surface the books stand on, and a front edge, both from a generated grain texture */
+    '.fs-row{position:relative;z-index:1}',
+    '.fs-plank{position:relative;margin:-9px 8px 0}',
+    '.fs-plank-top{height:16px;border-radius:3px 3px 0 0;',
+    'background:linear-gradient(rgba(0,0,0,.55),rgba(0,0,0,.12) 55%,rgba(255,255,255,.08)),var(--wood) 0 30%/auto 260% repeat-x}',
+    '.fs-plank-front{height:26px;border-radius:0 0 4px 4px;',
+    'background:linear-gradient(rgba(255,255,255,.32),rgba(255,255,255,.05) 2px,rgba(0,0,0,0) 45%,rgba(0,0,0,.4)),var(--wood) 0 0/auto 100% repeat-x;',
+    'box-shadow:0 26px 36px -16px rgba(0,0,0,.8),0 2px 3px rgba(0,0,0,.4)}',
+    '.fs-stage{position:fixed;inset:0;z-index:2147483000;perspective:1400px;pointer-events:none;visibility:hidden}',
+    '.fs-stage.on{visibility:visible;pointer-events:auto}',
+    '.fs-backdrop{position:absolute;inset:0;background:radial-gradient(ellipse at 50% 42%,rgba(46,48,52,.97),rgba(10,10,12,.985) 75%);opacity:0;transition:opacity .55s}',
+    '.fs-stage.dim .fs-backdrop{opacity:1}',
+    '.fs-stage .fs-viewer{position:absolute;inset:56px 0 0;opacity:0;color:#ddd}',
+    '.fs-stage .fs-viewer.show{opacity:1}',
+    '.fs-close{all:unset;position:absolute;top:10px;right:14px;height:40px;padding:0 16px;border-radius:999px;cursor:pointer;',
+    'color:#fff;background:rgba(255,255,255,.12);font:600 14px/40px system-ui,sans-serif;opacity:0;transition:opacity .4s}',
+    '.fs-close:hover{background:rgba(255,255,255,.22)}.fs-close:focus-visible{outline:2px solid #fff}',
+    '.fs-stage.dim .fs-close{opacity:1}',
+    '.fs-title{position:absolute;top:0;left:20px;right:140px;height:56px;display:flex;align-items:center;color:#fff;',
+    'font:600 16px/1.2 system-ui,sans-serif;opacity:0;transition:opacity .4s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.fs-stage.dim .fs-title{opacity:.85}',
+    '.fs-flyer{position:absolute;transform-style:preserve-3d;transition:none!important}',
+    '.fs-loading{width:40px;height:160px;border-radius:3px;background:rgba(255,255,255,.08);animation:fs-pulse 1s ease-in-out infinite alternate}',
+    '@keyframes fs-pulse{to{opacity:.4}}',
+    '@media (prefers-reduced-motion:reduce){.fs-slot:hover .fs-wob{animation:none}.fs-box,.fs-slot,.fs-end{transition:none}}'
+  ].join('');
+
+  function mk(tag, cls, parent) { var e = document.createElement(tag); if (cls) e.className = cls; if (parent) parent.appendChild(e); return e; }
+  function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  var reduced = function () { return global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches; };
+
+  function toCanvas(img) {
+    if (img instanceof HTMLCanvasElement) return img;
+    var c = document.createElement('canvas');
+    c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height;
+    c.getContext('2d').drawImage(img, 0, 0);
+    return c;
+  }
+  function average(canvas) {
+    var c = document.createElement('canvas'); c.width = c.height = 6;
+    var x = c.getContext('2d'); x.drawImage(canvas, 0, 0, 6, 6);
+    var d = x.getImageData(0, 0, 6, 6).data, r = 0, g = 0, b = 0, n = d.length / 4;
+    for (var i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+    r = r / n * 0.8; g = g / n * 0.8; b = b / n * 0.8;   // a little deeper than the cover
+    return { css: 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')', light: 0.299 * r + 0.587 * g + 0.114 * b > 150 };
+  }
+
+  var MATERIALS = {
+    walnut: { wood: ['#5b3a22', '#2f1c0f', '#8a5f3b'], metal: ['#5e4519', '#a47f3a', '#c9a456', '#e6c77d', '#fff0c4'] },
+    oak: { wood: ['#b88752', '#7d5530', '#dcb27c'], metal: ['#4b5259', '#8a939c', '#b9c1c8', '#dde3e8', '#ffffff'] },
+    ebony: { wood: ['#2b2220', '#110c0a', '#4d3b33'], metal: ['#5a2a16', '#a2553a', '#cf7c58', '#eba584', '#ffe0cc'] }
+  };
+
+  // Seamless wood-grain strip drawn on a canvas (cached per palette)
+  var woodCache = {};
+  function woodTexture(c) {
+    var key = c.join();
+    if (woodCache[key]) return woodCache[key];
+    var W = 900, H = 90, cv = document.createElement('canvas'), x = cv.getContext('2d');
+    cv.width = W; cv.height = H;
+    var seed = 7; function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+    x.fillStyle = c[0]; x.fillRect(0, 0, W, H);
+    // broad colour bands
+    for (var b = 0; b < 7; b++) {
+      var y0 = rnd() * H, g = x.createLinearGradient(0, y0 - 14, 0, y0 + 14);
+      g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.5, rnd() > 0.5 ? c[1] + '88' : c[2] + '77'); g.addColorStop(1, 'rgba(0,0,0,0)');
+      x.fillStyle = g; x.fillRect(0, y0 - 14, W, 28);
+    }
+    // fine grain lines: sums of sines with whole periods across the width, so the strip tiles seamlessly
+    for (var i = 0; i < 95; i++) {
+      var yb = rnd() * H, k1 = 1 + (rnd() * 3 | 0), k2 = 3 + (rnd() * 5 | 0), a1 = 1 + rnd() * 4, a2 = rnd() * 1.4, p1 = rnd() * 6.28, p2 = rnd() * 6.28;
+      x.beginPath();
+      for (var px = 0; px <= W; px += 6) {
+        var t = px / W * 6.2832, yy = yb + a1 * Math.sin(k1 * t + p1) + a2 * Math.sin(k2 * t + p2);
+        if (px) x.lineTo(px, yy); else x.moveTo(px, yy);
+      }
+      x.strokeStyle = (rnd() > 0.3 ? c[1] : c[2]) + (rnd() > 0.5 ? 'aa' : '55');
+      x.lineWidth = 0.6 + rnd() * 1.6;
+      x.stroke();
+    }
+    // a couple of knots (drawn twice across the seam)
+    for (var kn = 0; kn < 2; kn++) {
+      var kx = 150 + rnd() * 600, ky = 20 + rnd() * 50;
+      for (var dx = -W; dx <= W; dx += W) for (var r = 9; r > 0; r -= 1.5) {
+        x.beginPath(); x.ellipse(kx + dx, ky, r * 2.6, r * 0.8, 0, 0, 6.2832);
+        x.strokeStyle = c[1] + (r < 3 ? 'cc' : '55'); x.lineWidth = r < 3 ? 2 : 1; x.stroke();
+      }
+    }
+    return (woodCache[key] = cv.toDataURL('image/jpeg', 0.85));
+  }
+
+  function FlipShelf(el, opts) {
+    this.el = el;
+    this.opts = Object.assign({ bookHeight: 240, flipbook: {}, books: [] }, opts || {});
+    // spine thickness in px at bookHeight 240: min..max over minPages..maxPages (log scale)
+    this.opts.spine = Object.assign({ min: 15, max: 78, minPages: 4, maxPages: 400, curve: 0.9 }, this.opts.spine || {});
+    this.books = [];
+    this.busy = false;
+    var self = this;
+    if (!document.getElementById('fs-css')) { var st = mk('style'); st.id = 'fs-css'; st.textContent = CSS; document.head.appendChild(st); }
+    el.classList.add('fs');
+    this.row = mk('div', 'fs-row', el);
+    this.group = mk('div', 'fs-group', this.row);
+    this.group.setAttribute('role', 'list');
+    this.group.style.setProperty('--eh', Math.round(this.opts.bookHeight * 0.62) + 'px');
+    var endL = mk('div', 'fs-end fs-end-l', this.group);
+    this.endR = mk('div', 'fs-end fs-end-r', this.group);
+    [endL, this.endR].forEach(function (e) { e.setAttribute('aria-hidden', 'true'); mk('span', 'fs-shine', e); });
+    var plank = mk('div', 'fs-plank', el);
+    mk('div', 'fs-plank-top', plank); mk('div', 'fs-plank-front', plank);
+    this.setMaterial(this.opts.material || 'walnut');
+    this.row.addEventListener('pointerenter', function () { el.classList.add('fs-loose'); });
+    this.row.addEventListener('pointerleave', function () { if (!self.open) el.classList.remove('fs-loose'); });
+    this._key = function (e) { if (e.key === 'Escape' && self.open) self.close(); };
+    document.addEventListener('keydown', this._key);
+    this.opts.books.forEach(function (b) { self.add(b); });
+  }
+
+  FlipShelf.prototype = {
+    // 'walnut' (with brass), 'oak' (with steel), 'ebony' (with copper), or { wood: [base, dark, light], metal: [5 stops dark..bright] }
+    setMaterial: function (m) {
+      var p = typeof m === 'string' ? MATERIALS[m] || MATERIALS.walnut : m;
+      this.el.style.setProperty('--wood', 'url(' + woodTexture(p.wood) + ')');
+      for (var i = 0; i < 5; i++) this.el.style.setProperty('--m' + (i + 1), p.metal[i]);
+      this.material = m;
+    },
+
+    add: function (b) {
+      var self = this, book = { opts: b, title: b.title || (typeof b.pdf === 'string' ? decodeURIComponent(b.pdf.split('/').pop().replace(/\.pdf$/i, '')) : 'Untitled') };
+      this.books.push(book);
+      var slot = book.slot = mk('button', 'fs-slot');
+      this.group.insertBefore(slot, this.endR);
+      slot.type = 'button';
+      slot.setAttribute('role', 'listitem');
+      slot.setAttribute('aria-label', 'Open ' + book.title);
+      slot.style.width = '40px'; slot.style.height = (this.opts.bookHeight + 8) + 'px';
+      var ph = mk('div', 'fs-loading', slot); ph.style.height = this.opts.bookHeight + 'px';
+      var srcP = b.source ? Promise.resolve(b.source)
+        : b.pdf ? FB.pdfSource(b.pdf, { pdfjsBase: this.opts.flipbook.pdfjsBase })
+        : b.images ? FB.imageSource(b.images) : Promise.reject(new Error('No pdf'));
+      book.ready = srcP.then(function (src) {
+        book.src = src;
+        return src.render(0, 420);
+      }).then(function (img) {
+        var c = toCanvas(img), col = average(c);
+        book.cover = c.toDataURL('image/jpeg', 0.86);
+        slot.removeChild(ph);
+        self._build(book, col);
+      }).catch(function (err) {
+        ph.style.background = 'rgba(255,80,80,.25)';
+        slot.title = 'Could not open ' + book.title;
+        console.warn('FlipShelf:', err);
+      });
+      slot.addEventListener('click', function () { if (book.box) self.openBook(book); });
+      slot.addEventListener('pointerenter', function () { self._lean(book, 'hover'); });
+      slot.addEventListener('pointerleave', function () { self._lean(book, null); });
+      slot.addEventListener('focus', function () { if (slot.matches(':focus-visible')) { self._lean(book, 'hover'); self.el.classList.add('fs-loose'); } });
+      slot.addEventListener('blur', function () { self._lean(book, null); if (!self.open && !self.row.matches(':hover')) self.el.classList.remove('fs-loose'); });
+      return book.ready;
+    },
+
+    _build: function (book, col) {
+      var H = this.opts.bookHeight, W = H * (book.src.aspect || 0.7071);
+      // Spine thickness symbolises size: log scale of page count, clamped both ways, so a
+      // 4-page leaflet still reads as a book and a 400-page tome doesn't swallow the shelf.
+      var sp0 = this.opts.spine, k = H / 240;
+      var t = clamp(Math.log(book.src.count / sp0.minPages) / Math.log(sp0.maxPages / sp0.minPages), 0, 1);
+      var D = (sp0.min + (sp0.max - sp0.min) * Math.pow(t, sp0.curve)) * k;
+      book.dims = { w: W, h: H, d: D };
+      var slot = book.slot;
+      slot.style.width = Math.round(D) + 'px';
+      slot.style.setProperty('--cm', Math.round(W * 0.06 + 3) + 'px');
+      var wob = mk('div', 'fs-wob', slot);
+      var box = book.box = mk('div', 'fs-box', wob);
+      box.style.cssText = '--w:' + W + 'px;--h:' + H + 'px;--d:' + D + 'px;--c:' + col.css + ';--t:' + (col.light ? '#141414' : '#fbf8f1') +
+        ';left:' + ((parseFloat(slot.style.width) - W) / 2) + 'px';
+      var cover = mk('div', 'fs-cover', box), img = mk('img', '', cover);
+      img.src = book.cover; img.alt = '';
+      mk('div', 'fs-back', box);
+      var sp = mk('div', 'fs-spine', box);
+      mk('i', '', sp);
+      mk('b', '', sp).textContent = book.title;
+      mk('i', '', sp).textContent = D >= 24 ? book.src.count + ' p' : D >= 17 ? String(book.src.count) : '';
+      mk('div', 'fs-edge', box); mk('div', 'fs-top', box); mk('div', 'fs-bot', box);
+    },
+
+    // neighbours lean away from a hovered book, and into the gap of an open one
+    _lean: function (book, mode) {
+      if (this.open && mode !== 'gap' && mode !== 'clear') return;
+      var i = this.books.indexOf(book), prev = this.books[i - 1], next = this.books[i + 1];
+      var a = mode === 'gap' ? ['R', 'L'] : mode === 'hover' ? ['l', 'r'] : [null, null];
+      [[prev, a[0]], [next, a[1]]].forEach(function (p) {
+        if (!p[0]) return;
+        if (p[1]) p[0].slot.setAttribute('data-lean', p[1]); else p[0].slot.removeAttribute('data-lean');
+      });
+    },
+
+    _stage: function () {
+      if (this.stage) return this.stage;
+      var self = this, st = this.stage = mk('div', 'fs-stage', document.body);
+      mk('div', 'fs-backdrop', st);
+      this.titleEl = mk('div', 'fs-title', st);
+      this.viewerEl = mk('div', 'fs-viewer', st);
+      var close = this.closeBtn = mk('button', 'fs-close', st);
+      close.type = 'button'; close.textContent = 'Back to shelf';
+      close.addEventListener('click', function () { self.close(); });
+      this.viewer = FB.create(this.viewerEl, Object.assign({ tilt: 0.14 }, this.opts.flipbook, { entrance: 'none' }));
+      return st;
+    },
+
+    // the over-the-top flight: off the shelf, up and round, and down onto the cover's spot
+    _frames: function (book, target) {
+      var r = book.slot.getBoundingClientRect(), d = book.dims;
+      var cx = r.left + r.width / 2, cy = r.bottom - d.h / 2;
+      var tx = target.x + target.w / 2 - cx, ty = target.y + target.h / 2 - cy, s = target.h / d.h;
+      var mx = tx * 0.55, my = Math.min(ty, 0) * 0.6 - 150;
+      return {
+        left: cx - d.w / 2, top: cy - d.h / 2,
+        frames: [
+          { transform: 'translate3d(0,-22px,80px) rotateY(62deg)', offset: 0 },
+          { transform: 'translate3d(0,-40px,220px) rotateY(84deg) rotateZ(-5deg)', offset: 0.16, easing: 'cubic-bezier(.2,.7,.3,1)' },
+          { transform: 'translate3d(' + mx + 'px,' + my + 'px,340px) rotateY(-30deg) rotateZ(9deg) scale(' + s * 0.75 + ')', offset: 0.46, easing: 'cubic-bezier(.4,0,.2,1)' },
+          { transform: 'translate3d(' + tx + 'px,' + ty + 'px,60px) rotateY(12deg) rotateZ(-3deg) scale(' + s * 1.1 + ')', offset: 0.7, easing: 'cubic-bezier(.3,0,.3,1)' },
+          { transform: 'translate3d(' + tx + 'px,' + ty + 'px,0) rotateY(-5deg) rotateZ(1deg) scale(' + s * 0.96 + ')', offset: 0.86 },
+          { transform: 'translate3d(' + tx + 'px,' + ty + 'px,0) rotateY(0deg) rotateZ(0deg) scale(' + s + ')', offset: 1 }
+        ]
+      };
+    },
+
+    openBook: function (book) {
+      if (this.busy || this.open) return;
+      this.busy = true;
+      var self = this, st = this._stage(), quick = reduced();
+      this.el.classList.add('fs-loose');
+      st.classList.add('on');
+      this.titleEl.textContent = book.title;
+      this.viewerEl.classList.remove('show');
+      return this.viewer.load({ source: book.src, page: 0 }).then(function () {
+        self.open = book;
+        var target = self.viewer.pageRect(0) || { x: innerWidth / 2 - 150, y: innerHeight / 2 - 200, w: 300, h: 400 };
+        var f = self._frames(book, target);
+        var flyer = self.flyer = book.box.cloneNode(true);
+        flyer.classList.add('fs-flyer');
+        flyer.style.left = f.left + 'px'; flyer.style.top = f.top + 'px';
+        st.appendChild(flyer);
+        book.slot.setAttribute('data-gone', '');
+        self._lean(book, 'clear');
+        self._lean(book, 'gap');
+        requestAnimationFrame(function () { st.classList.add('dim'); });
+        var anim = flyer.animate(f.frames, { duration: quick ? 1 : 1350, fill: 'forwards' });
+        self._anim = anim;
+        return anim.finished;
+      }).then(function () {
+        self.viewerEl.classList.add('show');
+        self.flyer.remove();
+        if (!quick) self.viewerEl.animate([{ transform: 'scale(1.045)' }, { transform: 'scale(.99)' }, { transform: 'none' }],
+          { duration: 420, easing: 'cubic-bezier(.3,1.6,.5,1)' });
+        self.viewerEl.focus();
+        return wait(quick ? 0 : 160);
+      }).then(function () {
+        self.viewer.next();           // the cover swings open
+        self.busy = false;
+      }).catch(function (e) { self.busy = false; console.warn(e); });
+    },
+
+    close: function () {
+      var book = this.open;
+      if (!book || this.busy) return;
+      this.busy = true;
+      var self = this, v = this.viewer, st = this.stage, quick = reduced();
+      var closing = Promise.resolve();
+      if (v.spread > 0 && !quick) {   // shut the book first, with one real page turn
+        if (v.spread > 1) v.goTo(1);
+        v.prev();
+        closing = wait(900);
+      } else v.goTo(0);
+      return closing.then(function () {
+        var target = v.pageRect(0);
+        var f = self._frames(book, target);
+        var flyer = book.box.cloneNode(true);
+        flyer.classList.add('fs-flyer');
+        flyer.style.left = f.left + 'px'; flyer.style.top = f.top + 'px';
+        st.appendChild(flyer);
+        self.viewerEl.classList.remove('show');
+        st.classList.remove('dim');
+        var anim = flyer.animate(f.frames, { duration: quick ? 1 : 1150, fill: 'forwards', direction: 'reverse' });
+        return anim.finished.then(function () { return flyer; });
+      }).then(function (flyer) {
+        book.slot.removeAttribute('data-gone');
+        flyer.remove();
+        st.classList.remove('on');
+        self._lean(book, 'clear');
+        self.open = null;
+        if (!self.row.matches(':hover')) self.el.classList.remove('fs-loose');
+        self.busy = false;
+        book.slot.focus({ preventScroll: true });
+      });
+    },
+
+    destroy: function () {
+      document.removeEventListener('keydown', this._key);
+      if (this.viewer) this.viewer.destroy();
+      if (this.stage) this.stage.remove();
+      this.el.innerHTML = '';
+    }
+  };
+
+  FlipShelf.create = function (el, opts) { return new FlipShelf(typeof el === 'string' ? document.querySelector(el) : el, opts); };
+
+  function auto() {
+    var nodes = document.querySelectorAll('[data-flipshelf]:not(.fs)');
+    for (var i = 0; i < nodes.length; i++) {
+      var books = [];
+      try { books = JSON.parse(nodes[i].getAttribute('data-flipshelf')); } catch (e) { console.warn('FlipShelf: data-flipshelf is not valid JSON'); }
+      FlipShelf.create(nodes[i], { books: books, bookHeight: +nodes[i].getAttribute('data-book-height') || 240, material: nodes[i].getAttribute('data-material') || 'walnut' });
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', auto); else setTimeout(auto, 0);
+
+  global.FlipShelf = FlipShelf;
+})(window);
+</script>
