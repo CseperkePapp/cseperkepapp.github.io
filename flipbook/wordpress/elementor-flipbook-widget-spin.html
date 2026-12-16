@@ -279,7 +279,8 @@
     },
 
     load: function (o) {
-      var self = this;
+      var self = this, id = this._loadId = (this._loadId || 0) + 1;
+      if (!this.gl) return Promise.reject(new Error('WebGL is not available'));
       this._msg('Loading…');
       this._clearTextures();
       if (this.src && this.src.destroy && this._ownSrc) this.src.destroy();
@@ -290,12 +291,17 @@
       else if (o.pdf) p = pdfSource(o.pdf, {
         pdfjsBase: this.opts.pdfjsBase,
         onProgress: function (got, total) {
-          self._msg(total ? 'Loading… ' + Math.round(got / total * 100) + '%' : 'Loading… ' + Math.round(got / 1024) + ' KB');
+          if (id === self._loadId) self._msg(total ? 'Loading… ' + Math.round(got / total * 100) + '%' : 'Loading… ' + Math.round(got / 1024) + ' KB');
         }
       });
       else if (o.images) p = imageSource(o.images);
       else p = Promise.reject(new Error('Nothing to show: pass pdf, images or source'));
+      var own = this._ownSrc;
       return p.then(function (src) {
+        if (id !== self._loadId) {     // a newer load() won; drop this one quietly
+          if (own && src && src.destroy) src.destroy();
+          return;
+        }
         self.src = src;
         self.W = src.aspect || 0.7071;
         self._buildStatic();
@@ -307,6 +313,7 @@
         self._changed();
         self._emit('load', { pageCount: src.count });
       }).catch(function (err) {
+        if (id !== self._loadId) return;
         self._msg('Could not open this document. ' + (err && err.message ? err.message : ''));
         self._emit('error', err);
         throw err;
@@ -751,6 +758,7 @@
 
       if (this.opts.keyboard) this.el.addEventListener('keydown', function (e) {
         var k = e.key;
+        if ((k === ' ' || k === 'Enter') && e.target.closest && e.target.closest('button')) return; // let toolbar buttons work
         if (k === 'ArrowRight' || k === 'PageDown' || k === ' ') self.next();
         else if (k === 'ArrowLeft' || k === 'PageUp') self.prev();
         else if (k === 'Home') self.goTo(0);

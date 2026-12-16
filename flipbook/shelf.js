@@ -92,7 +92,7 @@
     '.fs-flyer{position:absolute;transform-style:preserve-3d;transition:none!important}',
     '.fs-loading{width:40px;height:160px;border-radius:3px;background:rgba(255,255,255,.08);animation:fs-pulse 1s ease-in-out infinite alternate}',
     '@keyframes fs-pulse{to{opacity:.4}}',
-    '@media (prefers-reduced-motion:reduce){.fs-slot:hover .fs-wob{animation:none}.fs-box,.fs-slot,.fs-end{transition:none}}'
+    '@media (prefers-reduced-motion:reduce){.fs-slot:hover .fs-wob,.fs-slot:focus-visible .fs-wob{animation:none}.fs-box,.fs-slot,.fs-end{transition:none}}'
   ].join('');
 
   function mk(tag, cls, parent) { var e = document.createElement(tag); if (cls) e.className = cls; if (parent) parent.appendChild(e); return e; }
@@ -172,7 +172,6 @@
     el.classList.add('fs');
     this.row = mk('div', 'fs-row', el);
     this.group = mk('div', 'fs-group', this.row);
-    this.group.setAttribute('role', 'list');
     this.group.style.setProperty('--eh', Math.round(this.opts.bookHeight * 0.62) + 'px');
     var endL = mk('div', 'fs-end fs-end-l', this.group);
     this.endR = mk('div', 'fs-end fs-end-r', this.group);
@@ -202,7 +201,6 @@
       var slot = book.slot = mk('button', 'fs-slot');
       this.group.insertBefore(slot, this.endR);
       slot.type = 'button';
-      slot.setAttribute('role', 'listitem');
       slot.setAttribute('aria-label', 'Open ' + book.title);
       slot.style.width = '40px'; slot.style.height = (this.opts.bookHeight + 8) + 'px';
       var ph = mk('div', 'fs-loading', slot); ph.style.height = this.opts.bookHeight + 'px';
@@ -269,6 +267,17 @@
     _stage: function () {
       if (this.stage) return this.stage;
       var self = this, st = this.stage = mk('div', 'fs-stage', document.body);
+      st.setAttribute('role', 'dialog');
+      st.setAttribute('aria-modal', 'true');
+      st.addEventListener('keydown', function (e) {   // keep Tab inside the open book
+        if (e.key !== 'Tab') return;
+        var f = [].filter.call(st.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])'),
+          function (n) { return !n.disabled && n.offsetParent !== null; });
+        if (!f.length) return;
+        var a = f[0], z = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === a) { z.focus(); e.preventDefault(); }
+        else if (!e.shiftKey && document.activeElement === z) { a.focus(); e.preventDefault(); }
+      });
       mk('div', 'fs-backdrop', st);
       this.titleEl = mk('div', 'fs-title', st);
       this.viewerEl = mk('div', 'fs-viewer', st);
@@ -305,6 +314,7 @@
       this.el.classList.add('fs-loose');
       st.classList.add('on');
       this.titleEl.textContent = book.title;
+      st.setAttribute('aria-label', book.title);
       this.viewerEl.classList.remove('show');
       return this.viewer.load({ source: book.src, page: 0 }).then(function () {
         self.open = book;
@@ -339,14 +349,22 @@
       if (!book || this.busy) return;
       this.busy = true;
       var self = this, v = this.viewer, st = this.stage, quick = reduced();
+      var settle = function () {     // wait for any page turn to finish (max ~3 s)
+        return new Promise(function (res) {
+          var t0 = Date.now();
+          (function poll() { if (!v.flip || Date.now() - t0 > 3000) res(); else setTimeout(poll, 50); })();
+        });
+      };
+      if (v.flip) v._commit(true);
       var closing = Promise.resolve();
       if (v.spread > 0 && !quick) {   // shut the book first, with one real page turn
         if (v.spread > 1) v.goTo(1);
         v.prev();
-        closing = wait(900);
+        closing = wait(60).then(settle);
       } else v.goTo(0);
       return closing.then(function () {
-        var target = v.pageRect(0);
+        if (v.flip) v._commit(true);
+        var target = v.pageRect(0) || { x: innerWidth / 2 - 150, y: innerHeight / 2 - 200, w: 300, h: 400 };
         var f = self._frames(book, target);
         var flyer = book.box.cloneNode(true);
         flyer.classList.add('fs-flyer');
@@ -363,9 +381,13 @@
         self._lean(book, 'clear');
         self.open = null;
         if (!self.row.matches(':hover')) self.el.classList.remove('fs-loose');
-        self.busy = false;
         book.slot.focus({ preventScroll: true });
-      });
+      }).catch(function (e) {
+        console.warn(e);
+        book.slot.removeAttribute('data-gone');
+        st.classList.remove('on', 'dim');
+        self.open = null;
+      }).then(function () { self.busy = false; });
     },
 
     destroy: function () {
