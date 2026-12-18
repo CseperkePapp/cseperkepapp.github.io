@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D PDF bookshelf</title>
+<meta name="claude:search" content="A 3D bookshelf for a collection of PDFs: magazines stand in a row with their spines facing you, wobble when hovered, and the one you pick jumps off the shelf, spins round and opens as a page-turning flipbook. Includes sample magazines and a button to add your own PDFs.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=Fraunces:opsz,wght@9..144,600;9..144,800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f4f2,#0f1011);--ink:light-dark(#111,#f1f1ef);--mint:#b8f5d0;--line:light-dark(#d8d9d5,#2a2b2d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:14px clamp(16px,3vw,32px);background:#1a1b1d;color:#f1f1ef}
+h1{font:700 clamp(22px,3vw,30px)/1.05 'Space Grotesk',sans-serif;margin:0;flex:1 1 auto}
+.btn{font:600 15px/1 Inter,sans-serif;border:0;border-radius:999px;padding:0 18px;min-height:44px;cursor:pointer;background:var(--mint);color:#0b0b0b;display:inline-flex;align-items:center}
+.btn:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.note{font-size:13px;color:#a6a7a3}
+#wall{background:radial-gradient(ellipse at 50% 0%,#3a3c40 0%,#1d1e21 65%);color:#e8e8e4;padding:12px 0 72px;min-height:min(70vh,620px);display:flex;flex-direction:column;justify-content:center}
+#wall .note{margin:0}
+.bar{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;padding:0 clamp(16px,3vw,32px)}
+.mats{display:flex;flex-wrap:wrap;gap:6px}
+.mats button{font:600 13px/1 Inter,sans-serif;min-height:36px;padding:0 14px;border-radius:999px;border:1.5px solid #55575c;background:transparent;color:#e8e8e4;cursor:pointer}
+.mats button[aria-checked=true]{background:var(--mint);border-color:var(--mint);color:#0b0b0b}
+.mats button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#shelf{max-width:1240px;width:100%;margin:0 auto}
+main{max-width:1240px;margin:0 auto;padding:40px clamp(16px,3vw,32px) 64px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:32px 48px}
+h2{font:700 26px/1.1 'Space Grotesk',sans-serif;margin:0 0 12px}
+p{margin:0 0 12px;max-width:68ch}
+.code{position:relative;background:#1a1b1d;color:#e8e8e4;border-radius:12px;padding:16px;font:13.5px/1.5 ui-monospace,Menlo,monospace}
+.code pre{margin:0;overflow-x:auto}
+.code .btn{position:absolute;right:10px;top:10px;min-height:36px;padding:0 14px;font-size:13px}
+.steps{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.steps li{display:grid;grid-template-columns:128px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.steps b{font-family:'Space Grotesk',sans-serif}
+code{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+  <h1>3D PDF bookshelf</h1>
+  <span class="note">Added PDFs stay in this browser.</span>
+  <label class="btn" for="file" tabindex="0" id="addLbl">Add PDFs to the shelf</label>
+  <input type="file" id="file" accept="application/pdf,.pdf" multiple hidden>
+</header>
+
+<section id="wall" aria-label="Bookshelf">
+  <div class="bar"><p class="note">Sample magazines, drawn in the page. Hover a spine, then pick one.</p>
+  <div class="mats" role="radiogroup" aria-label="Shelf material">
+    <button type="button" role="radio" aria-checked="true" data-m="walnut">Walnut &amp; brass</button>
+    <button type="button" role="radio" aria-checked="false" data-m="oak">Oak &amp; steel</button>
+    <button type="button" role="radio" aria-checked="false" data-m="ebony">Ebony &amp; copper</button>
+  </div>
+  <div class="mats fonts" role="radiogroup" aria-label="Spine font">
+    <button type="button" role="radio" aria-checked="true" data-f="" data-w="">System</button>
+    <button type="button" role="radio" aria-checked="false" data-f="Fraunces, Georgia, serif" data-w="800" style="font-family:Fraunces,serif">Fraunces</button>
+    <button type="button" role="radio" aria-checked="false" data-f="'Space Grotesk', sans-serif" data-w="700" style="font-family:'Space Grotesk',sans-serif">Space Grotesk</button>
+    <button type="button" role="radio" aria-checked="false" data-f="Georgia, serif" data-w="400" style="font-family:Georgia,serif;font-style:italic">Georgia</button>
+  </div></div>
+  <div id="shelf"></div>
+</section>
+
+<main>
+  <section>
+    <h2>How it behaves</h2>
+    <ul class="steps">
+      <li><b>On the shelf</b><span>Only the spines show, like a real bookshelf. Thickness shows the page count on a squeezed scale: a 4-page leaflet still reads as a book, a 280-page tome stands out without swallowing the shelf. Spine colours come from each cover.</span></li>
+      <li><b>Bookends</b><span>At rest the row is packed tight between brass bookends. Move into the shelf and they spring outward, the books loosen and turn just enough to hint at their covers.</span></li>
+      <li><b>Hover</b><span>The book slides forward and sways; its neighbours lean out of the way.</span></li>
+      <li><b>Pick one</b><span>It jumps off the shelf, swings up in an arc, spins round past the front, lands with a thump and the cover swings open. The neighbours slump into the gap.</span></li>
+      <li><b>Back to shelf</b><span>Or Esc: the book shuts with a real page turn and flies home along the same arc.</span></li>
+      <li><b>Materials</b><span>Generated wood grain on the shelf and brushed metal bookends, with a light sweep across the metal when they spring open. Three pairings to pick from.</span></li>
+      <li><b>Spine font</b><span>Pick any font for the titles, for the whole shelf or per book: <code>"font": "Georgia, serif"</code> in a book's entry overrides the shelf's <code>data-font</code>. Use a font your site already loads.</span></li>
+      <li><b>Calm mode</b><span>Visitors who ask for reduced motion get the same steps without the acrobatics.</span></li>
+    </ul>
+  </section>
+  <section>
+    <h2>Put it on your site</h2>
+    <p>Upload <code>flipbook.js</code>, <code>shelf.js</code> and the PDFs, then list the books:</p>
+    <div class="code"><button class="btn" type="button" data-copy="c1">Copy</button><pre id="c1">&lt;div data-flipshelf='[
+  {"pdf": "/files/spring.pdf", "title": "Spring catalogue"},
+  {"pdf": "/files/summer.pdf", "title": "Summer issue"}
+]' data-material="walnut" data-font="Fraunces, serif" data-font-weight="800"&gt;&lt;/div&gt;
+&lt;script src="/flipbook/flipbook.js"&gt;&lt;/script&gt;
+&lt;script src="/flipbook/shelf.js"&gt;&lt;/script&gt;</pre></div>
+    <p style="margin-top:16px">Titles go on the spines. Each PDF is read once: its first page becomes the cover, and the same copy opens in the flipbook.</p>
+  </section>
+</main>
+
+<script src="flipbook.js"></script>
+<script src="shelf.js"></script>
+<script>
+{
+  const themes = [
+    { t: 'Tidewater', s: 'Issue 07', n: 16, sky: ['#cfe7f0', '#8cc4d6'], sun: '#ff7a45', w: ['#2f7c8c', '#1f6474', '#0f4c5c', '#0a3946'] },
+    { t: 'Ember', s: 'Autumn notes', n: 48, sky: ['#ffd9b8', '#ff9a6b'], sun: '#fff2d8', w: ['#b3502d', '#93391f', '#702714', '#4c180b'] },
+    { t: 'Fernway', s: 'Field guide', n: 8, sky: ['#e6f1d8', '#b7d49a'], sun: '#f7c948', w: ['#5c8a3a', '#447029', '#2e561b', '#1d3d10'] },
+    { t: 'Night Market', s: 'City issue', n: 132, sky: ['#3a2f6b', '#17133a'], sun: '#f4e9c1', w: ['#5b3f8c', '#43306e', '#2d2152', '#1a1336'] },
+    { t: 'Salt & Stone', s: 'Kitchens', n: 24, sky: ['#eceae4', '#c9c5bb'], sun: '#d0473a', w: ['#8d8a82', '#6f6c65', '#53514b', '#383733'] },
+    { t: 'Paper Kites', s: 'For children', n: 4, sky: ['#fff4c2', '#ffd35c'], sun: '#e4572e', w: ['#2a9d8f', '#21867a', '#186b61', '#0f5049'] },
+    { t: 'Northbound', s: 'Winter routes', n: 280, sky: ['#eef6fb', '#bcd9ea'], sun: '#ffffff', w: ['#7fa9c6', '#5f8cae', '#41708f', '#285570'] }
+  ];
+  const ASPECT = 0.7071;
+  const copy = 'The tide goes out twice a day, and twice a day the flats fill with walkers, dogs and the patient people who come for the birds. Locals know the channels move every winter; the map you bought last year is already wrong. Start early, carry water, and turn back when the gulls go quiet. The light here is low, wide and silver, and it makes even a parked bicycle look like a decision.';
+  function wrap(ctx, text, x, y, w, lh, max) {
+    let line = '', n = 0;
+    for (const wd of text.split(' ')) {
+      const test = line ? line + ' ' + wd : wd;
+      if (ctx.measureText(test).width > w && line) { ctx.fillText(line, x, y); y += lh; line = wd; if (++n >= max) return y; }
+      else line = test;
+    }
+    if (line) { ctx.fillText(line, x, y); y += lh; }
+    return y;
+  }
+  function scene(ctx, x, y, w, h, th, k) {
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, th.sky[0]); g.addColorStop(1, th.sky[1]);
+    ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = th.sun; ctx.beginPath(); ctx.arc(x + w * (0.3 + (k % 3) * 0.2), y + h * 0.42, h * 0.13, 0, 7); ctx.fill();
+    th.w.forEach((c, j) => {
+      ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(x, y + h);
+      for (let i = 0; i <= 40; i++) ctx.lineTo(x + w * i / 40, y + h * (0.55 + j * 0.11) + Math.sin(i * 0.5 + j * 2 + k) * h * 0.025);
+      ctx.lineTo(x + w, y + h); ctx.fill();
+    });
+  }
+  function page(th, i, W) {
+    const H = Math.round(W / ASPECT), c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d'), u = W / 100, m = 8 * u, dark = th.t === 'Night Market';
+    ctx.fillStyle = '#fffdf8'; ctx.fillRect(0, 0, W, H);
+    if (i === 0) {
+      scene(ctx, 0, 0, W, H, th, 0);
+      ctx.fillStyle = dark ? '#f4e9c1' : '#fff';
+      ctx.font = `800 ${14 * u}px Fraunces, Georgia, serif`;
+      wrap(ctx, th.t, m, 24 * u, W - 2 * m, 14 * u, 2);
+      ctx.font = `600 ${3.6 * u}px Inter, sans-serif`;
+      ctx.fillText(th.s + '  ·  Sample magazine', m, H - 8 * u);
+      return c;
+    }
+    ctx.fillStyle = th.w[2]; ctx.font = `600 ${3 * u}px Inter, sans-serif`; ctx.fillText(th.t.toUpperCase(), m, 12 * u);
+    if (i % 2) {
+      scene(ctx, 0, 18 * u, W, H * 0.5, th, i);
+      ctx.fillStyle = '#14181b'; ctx.font = `800 ${7 * u}px Fraunces, Georgia, serif`;
+      const y = wrap(ctx, th.s + ', part ' + Math.ceil(i / 2), m, 18 * u + H * 0.5 + 12 * u, W - 2 * m, 8 * u, 2);
+      ctx.font = `400 ${3.2 * u}px Inter, sans-serif`; ctx.fillStyle = '#2b3034';
+      wrap(ctx, copy, m, y + 4 * u, W - 2 * m, 4.8 * u, 7);
+    } else {
+      ctx.fillStyle = '#14181b'; ctx.font = `800 ${8 * u}px Fraunces, Georgia, serif`;
+      const y = wrap(ctx, 'Notes from the road', m, 26 * u, W - 2 * m, 9 * u, 2);
+      ctx.font = `400 ${3.2 * u}px Inter, sans-serif`; ctx.fillStyle = '#2b3034';
+      let yy = y + 6 * u;
+      for (let p = 0; p < 3; p++) yy = wrap(ctx, copy, m, yy, W - 2 * m, 4.8 * u, 7) + 3 * u;
+    }
+    ctx.font = `600 ${2.8 * u}px Inter, sans-serif`; ctx.fillStyle = '#6b7176';
+    ctx.textAlign = i % 2 ? 'left' : 'right';
+    ctx.fillText(String(i + 1), i % 2 ? m : W - m, H - 5 * u);
+    return c;
+  }
+  const books = themes.map(th => ({
+    title: th.t,
+    source: { count: th.n, aspect: ASPECT, render: (i, w) => document.fonts.ready.then(() => page(th, i, w)) }
+  }));
+  const shelf = FlipShelf.create('#shelf', { books, bookHeight: Math.min(260, Math.max(170, innerHeight * 0.32)) });
+
+  document.querySelectorAll('.mats button[data-m]').forEach(b => b.addEventListener('click', () => {
+    shelf.setMaterial(b.dataset.m);
+    document.querySelectorAll('.mats button[data-m]').forEach(x => x.setAttribute('aria-checked', String(x === b)));
+  }));
+  document.querySelectorAll('.fonts button').forEach(b => b.addEventListener('click', () => {
+    shelf.setFont(b.dataset.f || null, b.dataset.w || null);
+    document.querySelectorAll('.fonts button').forEach(x => x.setAttribute('aria-checked', String(x === b)));
+  }));
+  document.getElementById('file').addEventListener('change', async e => {
+    for (const f of e.target.files) {
+      if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') continue;
+      shelf.add({ pdf: await f.arrayBuffer(), title: f.name.replace(/\.pdf$/i, '') });
+    }
+    e.target.value = '';
+  });
+  document.getElementById('addLbl').addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); document.getElementById('file').click(); }
+  });
+  document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent); b.textContent = 'Copied'; }
+    catch (e) { b.textContent = 'Select and copy'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 1800);
+  }));
+}
+</script>
+</body>
+</html>

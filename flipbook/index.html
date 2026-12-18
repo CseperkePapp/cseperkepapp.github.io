@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D PDF flipbook</title>
+<meta name="claude:search" content="A 3D page-turning flipbook viewer for PDFs, similar to issuu or other digital magazine readers. Open a PDF from your computer and turn its pages by dragging the corners, clicking or using the arrow keys; the pages curl and cast shadows in WebGL. Includes a sample magazine and embed code for your own website.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&family=Fraunces:opsz,wght@9..144,600;9..144,800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f4f2,#0f1011);--ink:light-dark(#111,#f1f1ef);--muted:light-dark(#555,#a6a7a3);--stage:light-dark(#1a1b1d,#1a1b1d);--mint:#b8f5d0;--line:light-dark(#d8d9d5,#2a2b2d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+pre{overflow-x:auto}code{overflow-wrap:anywhere}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:14px clamp(16px,3vw,32px);background:var(--stage);color:#f1f1ef}
+h1{font:700 clamp(22px,3vw,30px)/1.05 'Space Grotesk',sans-serif;margin:0;flex:1 1 auto}
+.btn{font:600 15px/1 Inter,sans-serif;border:0;border-radius:999px;padding:0 18px;min-height:44px;cursor:pointer;background:var(--mint);color:#0b0b0b;display:inline-flex;align-items:center;gap:8px}
+.btn:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.btn.ghost{background:transparent;color:inherit;box-shadow:inset 0 0 0 1.5px currentColor}
+.note{font-size:13px;color:#a6a7a3}
+#stage{position:relative;height:min(78vh,820px);min-height:420px;background:radial-gradient(ellipse at 50% 38%,#34363a 0%,#1a1b1d 70%);color:#ddd}
+#book{position:absolute;inset:0}
+#drop{position:absolute;inset:12px;border:2px dashed var(--mint);border-radius:16px;display:none;place-items:center;color:var(--mint);font:700 22px 'Space Grotesk',sans-serif;pointer-events:none;background:rgba(15,16,17,.6)}
+#stage.over #drop{display:grid}
+.sample{position:absolute;left:clamp(16px,3vw,32px);top:12px;font-size:13px;color:#a6a7a3}
+main{max-width:1240px;margin:0 auto;padding:40px clamp(16px,3vw,32px) 64px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:32px 48px}
+h2{font:700 26px/1.1 'Space Grotesk',sans-serif;margin:0 0 12px}
+p{margin:0 0 12px;max-width:68ch}
+.code{position:relative;background:var(--stage);color:#e8e8e4;border-radius:12px;padding:16px;font:13.5px/1.5 ui-monospace,Menlo,monospace}
+.code pre{margin:0}
+.code .btn{position:absolute;right:10px;top:10px;min-height:36px;padding:0 14px;font-size:13px}
+.steps{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.steps li{display:grid;grid-template-columns:128px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.steps b{font-family:'Space Grotesk',sans-serif}
+.mint{background:var(--mint);color:#0b0b0b;padding:0 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<header>
+  <h1>3D PDF flipbook</h1>
+  <span class="note">Your PDF stays in this browser. Nothing is uploaded.</span>
+  <button class="btn ghost" type="button" id="spin">Play newspaper intro</button>
+  <label class="btn" for="file" tabindex="0" id="openLbl">Open a PDF</label>
+  <input type="file" id="file" accept="application/pdf,.pdf" hidden>
+</header>
+
+<section id="stage" aria-label="Flipbook">
+  <div id="book"></div>
+  <span class="sample" id="sampleNote">Sample magazine, drawn in the page. Drop your own PDF anywhere here.</span>
+  <div id="drop">Drop the PDF to open it</div>
+</section>
+
+<main>
+  <section>
+    <h2>Turn pages like paper</h2>
+    <ul class="steps">
+      <li><b>Drag a corner</b><span>The page curls with your hand and falls the way you let go. A quick flick is enough.</span></li>
+      <li><b>Click or tap</b><span>Click the right page to go forward, the left page to go back.</span></li>
+      <li><b>Keys</b><span>Arrow keys, Page Up and Page Down, Home and End.</span></li>
+      <li><b>Hover a corner</b><span>With a mouse, the corner lifts a little to invite a turn.</span></li>
+      <li><b>Newspaper intro</b><span>Optional: the book spins in like an old film headline, in sepia with a flickering vignette, when it scrolls into view.</span></li>
+      <li><b>Full screen</b><span>The square button in the bar fills the screen.</span></li>
+    </ul>
+  </section>
+  <section>
+    <h2>Put it on your site</h2>
+    <p>Upload <code>flipbook.js</code>, <code>embed.html</code> and your PDF to your own hosting, then paste this where the book should appear:</p>
+    <div class="code"><button class="btn" type="button" data-copy="c1">Copy</button><pre id="c1">&lt;iframe src="/flipbook/embed.html?pdf=/files/catalogue.pdf"
+  style="width:100%;height:640px;border:0"
+  allowfullscreen&gt;&lt;/iframe&gt;</pre></div>
+    <p style="margin-top:16px">Or skip the iframe (leave out <code>data-flipbook-entrance</code> for no intro) and mount it straight into a page:</p>
+    <div class="code"><button class="btn" type="button" data-copy="c2">Copy</button><pre id="c2">&lt;div data-flipbook-pdf="/files/catalogue.pdf"
+     data-flipbook-entrance="spin"
+     style="height:640px;background:#1a1b1d"&gt;&lt;/div&gt;
+&lt;script src="/flipbook/flipbook.js"&gt;&lt;/script&gt;</pre></div>
+    <p style="margin-top:16px">The PDF must be on the same site as the page, or served with CORS allowed.</p>
+  </section>
+</main>
+
+<script src="flipbook.js"></script>
+<script>
+{
+  // ---------- a sample magazine drawn on canvas, so the demo works with no PDF ----------
+  const ASPECT = 0.7071, N = 12;
+  const pal = { sea: '#0f4c5c', foam: '#e8f3ef', sand: '#f2d7a6', sun: '#ff7a45', ink: '#14181b', grey: '#6b7176' };
+  const copy = 'The tide goes out twice a day, and twice a day the flats fill with walkers, dogs, kite boarders and the patient people who come for the birds. Locals know the channels move every winter; the map you bought last year is already wrong. Start early, carry water, and turn back when the gulls go quiet. The light here is the reason painters keep coming: low, wide and silver, it makes even a parked bicycle look like a decision. Most of the village closes by six, so plan supper first and the sunset second.';
+  const titles = ['Field notes', 'Walking the flats', 'The salt road', 'A kitchen by the dunes', 'Weather, read properly', 'Where to stay', 'Last light'];
+
+  function wrap(ctx, text, x, y, w, lh, maxLines) {
+    const words = text.split(' '); let line = '', n = 0;
+    for (const wd of words) {
+      const test = line ? line + ' ' + wd : wd;
+      if (ctx.measureText(test).width > w && line) { ctx.fillText(line, x, y); y += lh; line = wd; if (++n >= maxLines) return y; }
+      else line = test;
+    }
+    if (line) { ctx.fillText(line, x, y); y += lh; }
+    return y;
+  }
+  function scene(ctx, x, y, w, h, seed) {
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, seed % 2 ? '#ffd9b8' : '#cfe7f0'); g.addColorStop(1, seed % 2 ? '#ff9a6b' : '#8cc4d6');
+    ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = seed % 2 ? '#fff2d8' : pal.sun;
+    ctx.beginPath(); ctx.arc(x + w * (0.3 + (seed % 3) * 0.2), y + h * 0.42, h * 0.13, 0, 7); ctx.fill();
+    for (let k = 0; k < 4; k++) {
+      ctx.fillStyle = ['#2f7c8c', '#1f6474', '#0f4c5c', '#0a3946'][k];
+      ctx.beginPath(); ctx.moveTo(x, y + h);
+      for (let i = 0; i <= 40; i++) {
+        const px = x + w * i / 40;
+        ctx.lineTo(px, y + h * (0.55 + k * 0.11) + Math.sin(i * 0.5 + k * 2 + seed) * h * 0.025);
+      }
+      ctx.lineTo(x + w, y + h); ctx.fill();
+    }
+  }
+  function draw(i, W) {
+    const H = Math.round(W / ASPECT), c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d'), u = W / 100, m = 8 * u;
+    ctx.fillStyle = '#fffdf8'; ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = 'alphabetic';
+    if (i === 0 || i === N - 1) {
+      scene(ctx, 0, 0, W, H, i ? 3 : 0);
+      ctx.fillStyle = '#fff';
+      ctx.font = `800 ${17 * u}px Fraunces, Georgia, serif`;
+      ctx.fillText(i ? 'Until' : 'Tide', m, 26 * u);
+      ctx.fillText(i ? 'next tide.' : 'water', m, 43 * u);
+      ctx.font = `600 ${3.6 * u}px Inter, sans-serif`;
+      ctx.fillText(i ? 'Sample magazine, back cover' : 'Issue 07  ·  Sample magazine', m, 52 * u);
+      return c;
+    }
+    const kind = i % 3, t = titles[(i >> 1) % titles.length];
+    ctx.fillStyle = pal.ink;
+    if (kind === 1) {
+      ctx.fillStyle = pal.sea; ctx.font = `600 ${3 * u}px Inter, sans-serif`; ctx.fillText('FEATURE', m, 14 * u);
+      ctx.fillStyle = pal.ink; ctx.font = `800 ${10 * u}px Fraunces, Georgia, serif`;
+      const y = wrap(ctx, t, m, 27 * u, W - 2 * m, 11 * u, 3);
+      scene(ctx, m, y, W - 2 * m, 44 * u, i);
+      ctx.font = `400 ${3.2 * u}px Inter, sans-serif`; ctx.fillStyle = '#2b3034';
+      const cw = (W - 2 * m - 5 * u) / 2;
+      wrap(ctx, copy, m, y + 52 * u, cw, 4.8 * u, 10);
+      wrap(ctx, copy.split('. ').map(x => x.replace(/\.$/, '')).reverse().join('. ') + '.', m + cw + 5 * u, y + 52 * u, cw, 4.8 * u, 10);
+    } else if (kind === 2) {
+      scene(ctx, 0, 0, W, H * 0.62, i + 1);
+      ctx.fillStyle = pal.ink; ctx.font = `800 ${7.5 * u}px Fraunces, Georgia, serif`;
+      wrap(ctx, '“Turn back when the gulls go quiet.”', m, H * 0.62 + 16 * u, W - 2 * m, 8.6 * u, 3);
+      ctx.font = `400 ${3.2 * u}px Inter, sans-serif`; ctx.fillStyle = pal.grey;
+      wrap(ctx, copy, m, H * 0.62 + 46 * u, W - 2 * m, 4.8 * u, 7);
+    } else {
+      ctx.fillStyle = pal.sand; ctx.fillRect(0, 0, W, 34 * u);
+      ctx.fillStyle = pal.ink; ctx.font = `800 ${8 * u}px Fraunces, Georgia, serif`;
+      wrap(ctx, t, m, 18 * u, W - 2 * m, 9 * u, 2);
+      ctx.font = `600 ${4.2 * u}px Inter, sans-serif`; ctx.fillStyle = pal.sea;
+      wrap(ctx, 'A short guide for a long weekend, with the places that stay open late.', m, 46 * u, W - 2 * m, 6 * u, 3);
+      ctx.font = `400 ${3.2 * u}px Inter, sans-serif`; ctx.fillStyle = '#2b3034';
+      let y = 66 * u;
+      for (let p = 0; p < 3; p++) y = wrap(ctx, copy, m, y, W - 2 * m, 4.8 * u, 6) + 2.5 * u;
+    }
+    ctx.font = `600 ${2.8 * u}px Inter, sans-serif`; ctx.fillStyle = pal.grey;
+    ctx.textAlign = i % 2 ? 'left' : 'right';
+    ctx.fillText(String(i + 1), i % 2 ? m : W - m, H - 5 * u);
+    return c;
+  }
+  const sample = { count: N, aspect: ASPECT, render: (i, w) => document.fonts.ready.then(() => draw(i, w)) };
+
+  const book = Flipbook.create('#book', { source: sample });
+  document.getElementById('spin').addEventListener('click', () => book.playEntrance());
+  const stage = document.getElementById('stage'), note = document.getElementById('sampleNote');
+
+  async function openFile(f) {
+    if (!f) return;
+    if (!/pdf$/i.test(f.type) && !/\.pdf$/i.test(f.name)) { note.textContent = 'That file is not a PDF.'; return; }
+    note.textContent = f.name;
+    try { await book.load({ pdf: await f.arrayBuffer(), page: 0 }); }
+    catch (e) { note.textContent = 'Could not open ' + f.name + '.'; }
+  }
+  document.getElementById('file').addEventListener('change', e => openFile(e.target.files[0]));
+  document.getElementById('openLbl').addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); document.getElementById('file').click(); }
+  });
+  stage.addEventListener('dragover', e => { e.preventDefault(); stage.classList.add('over'); });
+  stage.addEventListener('dragleave', e => { if (e.target === stage || !stage.contains(e.relatedTarget)) stage.classList.remove('over'); });
+  stage.addEventListener('drop', e => { e.preventDefault(); stage.classList.remove('over'); openFile(e.dataTransfer.files[0]); });
+
+  document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+    const text = document.getElementById(b.dataset.copy).textContent;
+    try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; }
+    catch (e) { b.textContent = 'Select and copy'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 1800);
+  }));
+}
+</script>
+</body>
+</html>
