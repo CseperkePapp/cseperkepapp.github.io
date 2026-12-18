@@ -5,8 +5,12 @@
  *
  *   FlipShelf.create(element, { books: [{ pdf: 'a.pdf', title: 'Spring catalogue' }, ...] });
  *
+ * Spine titles use font (any CSS font-family, e.g. '"Playfair Display", serif') and fontWeight
+ * (default 700). Both can also be set per book. The font must already be loaded on the page.
+ *
  * Or with no script of your own:
- *   <div data-flipshelf='[{"pdf":"a.pdf","title":"Spring"},{"pdf":"b.pdf","title":"Summer"}]'></div>
+ *   <div data-flipshelf='[{"pdf":"a.pdf","title":"Spring"},{"pdf":"b.pdf","title":"Summer"}]'
+ *        data-font='Georgia, serif' data-font-weight="400"></div>
  */
 (function (global) {
   'use strict';
@@ -60,7 +64,7 @@
     '.fs-spine{transform:rotateY(-90deg) translateZ(calc(var(--w)/2));color:var(--t);border-radius:3px;',
     'background:linear-gradient(90deg,rgba(0,0,0,.35),rgba(255,255,255,.16) 30%,rgba(255,255,255,.02) 60%,rgba(0,0,0,.35)),var(--c);',
     'display:flex;align-items:center;justify-content:space-between;flex-direction:column;padding:12px 0;box-sizing:border-box}',
-    '.fs-spine b{writing-mode:vertical-rl;font:700 clamp(9px,calc(var(--d)*.4),17px)/1 system-ui,sans-serif;letter-spacing:.02em;',
+    '.fs-spine b{writing-mode:vertical-rl;font:var(--fs-weight,700) clamp(9px,calc(var(--d)*.4),17px)/1 var(--fs-font,system-ui,sans-serif);letter-spacing:.02em;',
     'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-height:calc(var(--h) - 60px)}',
     '.fs-spine i{font:600 10px/1 system-ui,sans-serif;font-style:normal;opacity:.75;white-space:nowrap}',
     '.fs-spine::before,.fs-spine::after{content:"";position:absolute;left:0;right:0;height:2px;background:var(--t);opacity:.35}',
@@ -87,7 +91,7 @@
     '.fs-close:hover{background:rgba(255,255,255,.22)}.fs-close:focus-visible{outline:2px solid #fff}',
     '.fs-stage.dim .fs-close{opacity:1}',
     '.fs-title{position:absolute;top:0;left:20px;right:140px;height:56px;display:flex;align-items:center;color:#fff;',
-    'font:600 16px/1.2 system-ui,sans-serif;opacity:0;transition:opacity .4s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    'font:600 16px/1.2 var(--fs-font,system-ui,sans-serif);opacity:0;transition:opacity .4s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.fs-stage.dim .fs-title{opacity:.85}',
     '.fs-flyer{position:absolute;transform-style:preserve-3d;transition:none!important}',
     '.fs-loading{width:40px;height:160px;border-radius:3px;background:rgba(255,255,255,.08);animation:fs-pulse 1s ease-in-out infinite alternate}',
@@ -179,6 +183,7 @@
     var plank = mk('div', 'fs-plank', el);
     mk('div', 'fs-plank-top', plank); mk('div', 'fs-plank-front', plank);
     this.setMaterial(this.opts.material || 'walnut');
+    this.setFont(this.opts.font, this.opts.fontWeight);
     this.row.addEventListener('pointerenter', function () { el.classList.add('fs-loose'); });
     this.row.addEventListener('pointerleave', function () { if (!self.open) el.classList.remove('fs-loose'); });
     this._key = function (e) { if (e.key === 'Escape' && self.open) self.close(); };
@@ -193,6 +198,12 @@
       this.el.style.setProperty('--wood', 'url(' + woodTexture(p.wood) + ')');
       for (var i = 0; i < 5; i++) this.el.style.setProperty('--m' + (i + 1), p.metal[i]);
       this.material = m;
+    },
+
+    // shelf-wide spine font: any CSS font-family string and weight; null keeps the default (system-ui, 700)
+    setFont: function (family, weight) {
+      var set = function (el, k, v) { if (v != null && v !== '') el.style.setProperty(k, String(v)); else el.style.removeProperty(k); };
+      set(this.el, '--fs-font', family); set(this.el, '--fs-weight', weight);
     },
 
     add: function (b) {
@@ -248,7 +259,10 @@
       mk('div', 'fs-back', box);
       var sp = mk('div', 'fs-spine', box);
       mk('i', '', sp);
-      mk('b', '', sp).textContent = book.title;
+      var tb = mk('b', '', sp);
+      tb.textContent = book.title;
+      if (book.opts.font) tb.style.setProperty('--fs-font', book.opts.font);
+      if (book.opts.fontWeight != null) tb.style.setProperty('--fs-weight', String(book.opts.fontWeight));
       mk('i', '', sp).textContent = D >= 24 ? book.src.count + ' p' : D >= 17 ? String(book.src.count) : '';
       mk('div', 'fs-edge', box); mk('div', 'fs-top', box); mk('div', 'fs-bot', box);
     },
@@ -314,6 +328,7 @@
       this.el.classList.add('fs-loose');
       st.classList.add('on');
       this.titleEl.textContent = book.title;
+      this.titleEl.style.setProperty('--fs-font', book.opts.font || this.el.style.getPropertyValue('--fs-font') || 'system-ui,sans-serif');
       st.setAttribute('aria-label', book.title);
       this.viewerEl.classList.remove('show');
       return this.viewer.load({ source: book.src, page: 0 }).then(function () {
@@ -405,7 +420,8 @@
     for (var i = 0; i < nodes.length; i++) {
       var books = [];
       try { books = JSON.parse(nodes[i].getAttribute('data-flipshelf')); } catch (e) { console.warn('FlipShelf: data-flipshelf is not valid JSON'); }
-      FlipShelf.create(nodes[i], { books: books, bookHeight: +nodes[i].getAttribute('data-book-height') || 240, material: nodes[i].getAttribute('data-material') || 'walnut' });
+      FlipShelf.create(nodes[i], { books: books, bookHeight: +nodes[i].getAttribute('data-book-height') || 240, material: nodes[i].getAttribute('data-material') || 'walnut',
+        font: nodes[i].getAttribute('data-font'), fontWeight: nodes[i].getAttribute('data-font-weight') });
     }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', auto); else setTimeout(auto, 0);

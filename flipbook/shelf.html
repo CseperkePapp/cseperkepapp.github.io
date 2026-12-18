@@ -51,6 +51,12 @@ code{overflow-wrap:anywhere}
     <button type="button" role="radio" aria-checked="true" data-m="walnut">Walnut &amp; brass</button>
     <button type="button" role="radio" aria-checked="false" data-m="oak">Oak &amp; steel</button>
     <button type="button" role="radio" aria-checked="false" data-m="ebony">Ebony &amp; copper</button>
+  </div>
+  <div class="mats fonts" role="radiogroup" aria-label="Spine font">
+    <button type="button" role="radio" aria-checked="true" data-f="" data-w="">System</button>
+    <button type="button" role="radio" aria-checked="false" data-f="Fraunces, Georgia, serif" data-w="800" style="font-family:Fraunces,serif">Fraunces</button>
+    <button type="button" role="radio" aria-checked="false" data-f="'Space Grotesk', sans-serif" data-w="700" style="font-family:'Space Grotesk',sans-serif">Space Grotesk</button>
+    <button type="button" role="radio" aria-checked="false" data-f="Georgia, serif" data-w="400" style="font-family:Georgia,serif;font-style:italic">Georgia</button>
   </div></div>
   <div id="shelf"></div>
 </section>
@@ -65,6 +71,7 @@ code{overflow-wrap:anywhere}
       <li><b>Pick one</b><span>It jumps off the shelf, swings up in an arc, spins round past the front, lands with a thump and the cover swings open. The neighbours slump into the gap.</span></li>
       <li><b>Back to shelf</b><span>Or Esc: the book shuts with a real page turn and flies home along the same arc.</span></li>
       <li><b>Materials</b><span>Generated wood grain on the shelf and brushed metal bookends, with a light sweep across the metal when they spring open. Three pairings to pick from.</span></li>
+      <li><b>Spine font</b><span>Pick any font for the titles, for the whole shelf or per book: <code>"font": "Georgia, serif"</code> in a book's entry overrides the shelf's <code>data-font</code>. Use a font your site already loads.</span></li>
       <li><b>Calm mode</b><span>Visitors who ask for reduced motion get the same steps without the acrobatics.</span></li>
     </ul>
   </section>
@@ -74,7 +81,7 @@ code{overflow-wrap:anywhere}
     <div class="code"><button class="btn" type="button" data-copy="c1">Copy</button><pre id="c1">&lt;div data-flipshelf='[
   {"pdf": "/files/spring.pdf", "title": "Spring catalogue"},
   {"pdf": "/files/summer.pdf", "title": "Summer issue"}
-]' data-material="walnut"&gt;&lt;/div&gt;
+]' data-material="walnut" data-font="Fraunces, serif" data-font-weight="800"&gt;&lt;/div&gt;
 &lt;script src="/flipbook/flipbook.js"&gt;&lt;/script&gt;
 &lt;script src="/flipbook/shelf.js"&gt;&lt;/script&gt;</pre></div>
     <p style="margin-top:16px">Titles go on the spines. Each PDF is read once: its first page becomes the cover, and the same copy opens in the flipbook.</p>
@@ -155,9 +162,13 @@ code{overflow-wrap:anywhere}
   }));
   const shelf = FlipShelf.create('#shelf', { books, bookHeight: Math.min(260, Math.max(170, innerHeight * 0.32)) });
 
-  document.querySelectorAll('.mats button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.mats button[data-m]').forEach(b => b.addEventListener('click', () => {
     shelf.setMaterial(b.dataset.m);
-    document.querySelectorAll('.mats button').forEach(x => x.setAttribute('aria-checked', String(x === b)));
+    document.querySelectorAll('.mats button[data-m]').forEach(x => x.setAttribute('aria-checked', String(x === b)));
+  }));
+  document.querySelectorAll('.fonts button').forEach(b => b.addEventListener('click', () => {
+    shelf.setFont(b.dataset.f || null, b.dataset.w || null);
+    document.querySelectorAll('.fonts button').forEach(x => x.setAttribute('aria-checked', String(x === b)));
   }));
   document.getElementById('file').addEventListener('change', async e => {
     for (const f of e.target.files) {

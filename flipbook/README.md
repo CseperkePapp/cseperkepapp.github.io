@@ -26,6 +26,8 @@ WordPress: `flipbook/wordpress/elementor-flipbook-widget-spin.html` is the intro
 ```
 JS: `FlipShelf.create(el, { books: [...], bookHeight: 240, spine: { min: 15, max: 78, minPages: 4, maxPages: 400, curve: 0.9 }, flipbook: { /* Flipbook options */ } })`. Spine thickness = log scale of page count, clamped at both ends (px at bookHeight 240; scales with height)., `shelf.add({pdf, title})`.
 Materials: `data-material="walnut|oak|ebony"` or `material:` option / `shelf.setMaterial()` (walnut+brass, oak+steel, ebony+copper, or `{wood:[base,dark,light], metal:[5 stops]}`); wood grain is generated on a canvas, no image files.
+
+Spine font: `data-font="Georgia, serif"` + `data-font-weight="400"`, or `font:` / `fontWeight:` options, `shelf.setFont(family, weight)`, and per book `{"font": ..., "fontWeight": ...}` to override. Any CSS font-family; the page must already load the font. Default: system-ui, 700.
 WordPress: `flipbook/wordpress/elementor-flipbook-shelf-widget.html`. Demo: `flipbook/shelf.html`.
 
 ## JavaScript API
